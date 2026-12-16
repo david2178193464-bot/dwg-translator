@@ -1,0 +1,720 @@
+# -*- coding: utf-8 -*-
+"""
+工程图纸翻译核心内核（PDF / DXF 共用）
+=====================================
+移植自两个开源项目验证过的设计：
+- 数字占位符保护、术语记忆库、返回校验：ru-drawing-cn-annotator
+  (https://github.com/iZHENGjy/ru-drawing-cn-annotator)
+- 三级字号适配、QA 清单：InSituCAD
+  (https://github.com/u1366383566-cmd/InSituCAD)
+
+本模块不依赖 PDF/DXF 具体库，只做：配置校验、文本过滤、占位符、
+翻译调用、记忆库、排版避让、QA 统计。供命令行和 Streamlit 同时调用。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import requests
+
+_USAGE_LOCK = threading.Lock()
+_USAGE = {"api_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+def reset_usage() -> None:
+    """每次处理文件前清零 token 统计。"""
+    with _USAGE_LOCK:
+        _USAGE.update({"api_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+
+
+def record_usage(usage: Optional[dict]) -> None:
+    """累加一次 API 调用的 token 用量（火山方舟返回的 usage 字段）。"""
+    if not isinstance(usage, dict):
+        return
+    with _USAGE_LOCK:
+        _USAGE["api_calls"] += 1
+        _USAGE["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+        _USAGE["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+        _USAGE["total_tokens"] += int(usage.get("total_tokens") or 0)
+
+
+def get_usage() -> Dict[str, int]:
+    with _USAGE_LOCK:
+        return dict(_USAGE)
+
+# ----------------------------------------------------------------------
+# 默认配置（白名单基准：越界自动回退，防止调参把程序改崩）
+# ----------------------------------------------------------------------
+DEFAULT_CONFIG: Dict = {
+    # API
+    "volc_api_key": "",
+    "volc_endpoint_id": "",
+    "volc_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+    "api_timeout": 120,
+    "api_max_retries": 3,
+    "max_texts_per_request": 8,
+    "concurrency": 4,   # 同时发出的批次数（并发提速）
+    # 翻译
+    "profession": "建筑工程",
+    "output_suffix": "_翻译版",
+    "glossary": {},
+    "cache_path": "",
+    # 排版（PDF 用 pt，DXF 用相对比例）
+    "font_height_ratio": 0.8,
+    "min_font_size": 6.0,
+    "max_font_size": 10.0,
+    "dxf_min_font_ratio": 0.55,   # DXF 缩字下限 = 原文字高 × 该比例
+    "text_gap": 1.5,
+    # DXF
+    "skip_layers": {
+        "DEFPOINTS", "DIM", "DIMENSION", "AXIS", "TITLE",
+        "BORDER", "HATCH", "FRAME", "TABLE", "REVISION",
+    },
+    "translate_mode": "right",  # replace / above / right
+    "include_block_text": True,
+    "avoid_lines": True,
+    # PDF
+    "font_path": "",   # 留空自动查找（Windows 用系统字体，云端用项目自带 fonts/）
+    "font_name": "SimHei",
+    "font_size_ratio": 0.7,
+    "page_margin": 16,
+    "text_color": (0.0, 0.0, 0.75),
+    "exclude_right_ratio": 0.0,   # 右侧忽略区域比例（0=全图都翻，标题栏想跳过可调大）
+    "ocr_mode": "auto",           # PDF：auto 自动兜底 / force 强制整页 OCR / off 关闭
+    "use_ocr_fallback": True,
+    "ai_review": True,            # 翻译完 AI 复核修补未通过质检的条目
+    "ai_plan": True,              # 翻译前先让 AI 看整张图，规划哪些该翻、哪些跳过
+    "price_input_per_m": 3.2,     # 接入点模型单价：输入 元/百万 tokens（可自行修改）
+    "price_output_per_m": 16.0,   # 接入点模型单价：输出 元/百万 tokens
+}
+
+# ----------------------------------------------------------------------
+# 中文字体定位：兼容 Windows 本机 / Linux 云端（Streamlit Community Cloud）
+# 优先顺序：配置指定 → 项目自带 fonts/ → 常见系统字体
+# ----------------------------------------------------------------------
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUNDLED_FONT = os.path.join(_PROJECT_ROOT, "fonts", "NotoSansCJKsc-Regular.otf")
+_SYSTEM_FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+]
+
+
+def resolve_font_path(preferred: str = "") -> str:
+    """返回第一个存在的中文字体路径，找不到返回空串。"""
+    for p in [preferred, *_SYSTEM_FONT_CANDIDATES, BUNDLED_FONT]:
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+
+# 数值参数允许范围（白名单）
+_NUM_RANGES = {
+    "api_timeout": (30, 600),
+    "api_max_retries": (0, 5),
+    "max_texts_per_request": (1, 20),
+    "concurrency": (1, 8),
+    "price_input_per_m": (0.0, 1000.0),
+    "price_output_per_m": (0.0, 1000.0),
+    "font_height_ratio": (0.5, 1.2),
+    "dxf_min_font_ratio": (0.3, 1.0),
+    "min_font_size": (3.0, 20.0),
+    "max_font_size": (3.0, 24.0),
+    "text_gap": (0.5, 10.0),
+    "page_margin": (0.0, 50.0),
+    "exclude_right_ratio": (0.0, 0.9),
+}
+_INT_KEYS = {"max_texts_per_request", "api_max_retries", "concurrency"}
+
+
+def validate_config(config: Dict) -> Dict:
+    """参数校验：非法类型/越界自动回退默认值，防止调参改崩程序。"""
+    cfg = DEFAULT_CONFIG.copy()
+    if isinstance(config, dict):
+        cfg.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
+
+    for key, (lo, hi) in _NUM_RANGES.items():
+        try:
+            value = float(cfg[key])
+            cfg[key] = int(value) if key in _INT_KEYS else value
+            cfg[key] = max(lo, min(hi, cfg[key]))
+        except (TypeError, ValueError):
+            cfg[key] = DEFAULT_CONFIG[key]
+
+    if cfg["translate_mode"] not in {"replace", "above", "right"}:
+        cfg["translate_mode"] = "right"
+    if cfg.get("ocr_mode") not in {"auto", "force", "off"}:
+        cfg["ocr_mode"] = "auto"
+    if not cfg.get("use_ocr_fallback", True) and cfg.get("ocr_mode") == "auto":
+        cfg["ocr_mode"] = "off"
+    if not isinstance(cfg["skip_layers"], (set, list, tuple)):
+        cfg["skip_layers"] = DEFAULT_CONFIG["skip_layers"]
+    cfg["skip_layers"] = {str(x).upper() for x in cfg["skip_layers"]}
+    if not isinstance(cfg["glossary"], dict):
+        cfg["glossary"] = {}
+    return cfg
+
+
+# ----------------------------------------------------------------------
+# 文本过滤 + 制图符号解码
+# ----------------------------------------------------------------------
+_STATIC_CODE_RE = re.compile(r"^[A-Za-z]{0,3}[\d.\-/:*×ΦφØø°]*\d[\d.\-/:*×ΦφØø°]*$")
+_SKIP_PATTERNS = [
+    r"copyright", r"all rights reserved", r"^scale\s*:",
+    r"^drawing\s+no\.?\s*:", r"^revision\s*:", r"^date\s*:",
+    r"^checked\s+by\s*:", r"^drawn\s+by\s*:", r"^approved\s+by\s*:",
+    r"^reference\s+file\s*:", r"^www\.", r"@",
+]
+
+_DXF_CODE_MAP = {"%%d": "°", "%%c": "Ø", "%%p": "±"}
+_DXF_TOGGLE_RE = re.compile(r"%%[uUoOkK]", re.IGNORECASE)
+
+
+def clean_dxf_text(text: str) -> str:
+    """解码 DXF 里的 %%d/%%c/%%p 符号，去掉 %%u 等开关码。"""
+    s = (text or "").strip()
+    for k, v in _DXF_CODE_MAP.items():
+        s = s.replace(k, v).replace(k.upper(), v)
+    s = _DXF_TOGGLE_RE.sub("", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# 图纸编号 / 图号：如 RUM-20-MAG-P-DRW-HAC-004（OCR 可能把 - 认成 —）
+_DRAWING_NO_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Z0-9\-—–]*\d)(?=[A-Z0-9\-—–]*[A-Z])"
+    r"[A-Z]{1,5}(?:[-—–][A-Z0-9]+){2,}(?![A-Za-z0-9])")
+_SHEET_NO_RE = re.compile(r"(?<![A-Za-z0-9])SH\d{1,3}(?![A-Za-z0-9])")
+_TITLE_FIELD_RE = re.compile(
+    r"^(?:PROJECT|PROJECT\s+(?:COMPANY|NAME)|STATUS|SCALE|DATE|REV\.?|TITLE|SIZE|"
+    r"PAGE(?:\s*NO\.?)?|DRAWING\s+NO\.?|CONTRACT\s*NO\.?|EPC\s+CONTRACTOR|"
+    r"OWNERS?\s+ENGINEERING|DEVELOPERS?|DESIGNER|OFFTAKER|DESIGNED(?:\s+BY)?|"
+    r"CHECKED(?:\s+BY)?|APPROVED(?:\s+BY)?|DOCUMENT\s+OWNER)$", re.IGNORECASE)
+
+
+def strip_drawing_codes(text: str) -> str:
+    """去掉图纸编号/图幅号（RUM-xx-xxx / SH01），只留下需要翻译的描述文字。"""
+    s = clean_dxf_text(text)
+    s = _DRAWING_NO_RE.sub(" ", s)
+    s = _SHEET_NO_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -—–_,;:")
+    return s
+
+
+def should_translate(text: str) -> bool:
+    """判断一条文字是否需要翻译。纯数字/代号/图号/图签字段跳过。"""
+    text = clean_dxf_text(text)
+    if not text:
+        return False
+    # 整条只有图纸编号（如 RUM-20-MAG-P-DRW-HAC-004 SH01）：不翻译
+    t = strip_drawing_codes(text)
+    if not t:
+        return False
+    if re.fullmatch(r"[\d\s.,×xXΦφØø°º%/\\\-—+()\[\]{}:;]+", t):
+        return False
+    if _STATIC_CODE_RE.fullmatch(t):
+        return False
+    if re.fullmatch(r"[A-Z]{1,8}[-_]?\d+[A-Z0-9_-]*", t):
+        return False
+    # 全大写字母数字代号（SA106GR.B / B16.11 / TP02 / DN7200 / N1 等）：不翻译
+    if re.fullmatch(r"[A-Z0-9][A-Z0-9.\-#/]*", t) and re.search(r"\d", t):
+        return False
+    # 纯大写短代号（FL / BW / SW / PT 等）：不翻译
+    if re.fullmatch(r"[A-Z]{1,3}[.\-]?", t):
+        return False
+    # 拆成词后只剩代号/数字（如 "1 SA106GR.B"、"N1 20\""）：没有可翻译的英文词
+    toks = re.findall(r"[A-Za-z0-9][A-Za-z0-9.\-#/]*", t)
+    meaningful = [
+        w for w in toks
+        if not (re.search(r"\d", w) and re.fullmatch(r"[A-Z0-9][A-Z0-9.\-#/]*", w))
+    ]
+    if not meaningful or all(len(w) <= 1 for w in meaningful):
+        return False
+    if any(re.search(p, t, re.IGNORECASE) for p in _SKIP_PATTERNS):
+        return False
+    # 图签栏固定字段（公司/项目/签名/日期/比例/图号等）：不翻译，避免整片图签被翻乱
+    if _TITLE_FIELD_RE.match(t):
+        return False
+    return bool(re.search(r"[A-Za-z]", t)) and len(t) > 1
+
+
+def looks_static(text: str) -> bool:
+    """纯数字/尺寸/代号判定：不翻译，但作为不可侵犯的排版障碍。"""
+    t = (text or "").strip()
+    return bool(t and _STATIC_CODE_RE.fullmatch(t))
+
+
+def estimate_width(text: str, height: float) -> float:
+    """按字高估算文本宽度：中文全角=字高，英文/数字=0.58×字高，空格更窄。"""
+    w = 0.0
+    for c in text or "":
+        if ord(c) > 127:
+            w += height
+        elif c == " ":
+            w += height * 0.3
+        else:
+            w += height * 0.58
+    return max(w, height)
+
+
+# ----------------------------------------------------------------------
+# 数字占位符保护（移植自 ru 项目 engine/tm.py）
+# ----------------------------------------------------------------------
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+_PH_RE = re.compile(r"⟨(\d+)⟩")
+
+
+def protect_numbers(text: str) -> Tuple[str, List[str]]:
+    """把数字替换为占位符，返回 (占位后文本, 原始数字列表)。"""
+    nums: List[str] = []
+
+    def _rep(m: re.Match) -> str:
+        nums.append(m.group(0))
+        return f"⟨{len(nums)}⟩"
+
+    return _NUM_RE.sub(_rep, text), nums
+
+
+def restore_numbers(translation: str, nums: List[str]) -> str:
+    """把占位符还原成原始数字；占位符对不上的原样保留。"""
+    def _rep(m: re.Match) -> str:
+        idx = int(m.group(1)) - 1
+        return nums[idx] if 0 <= idx < len(nums) else m.group(0)
+
+    return _PH_RE.sub(_rep, translation)
+
+
+def missing_placeholders(src_key: str, zh: str) -> List[str]:
+    """校验译文里的占位符和原文一致；返回对不上的占位符编号列表。"""
+    want = sorted(_PH_RE.findall(src_key))
+    got = sorted(_PH_RE.findall(zh or ""))
+    return [x for x in want if x not in got]
+
+
+_EN_NUM_WORDS = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20", "thirty": "30", "forty": "40",
+    "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80",
+    "ninety": "90", "hundred": "100", "half": "0.5", "single": "1",
+    "double": "2", "triple": "3", "once": "1", "twice": "2",
+}
+
+
+def strip_stray_latin(zh: str, src: str) -> str:
+    """清掉译文里多出的拉丁字母噪声（原文没有、模型/OCR 混进来的，如 '各面开孔内EA JING'）。"""
+    if not zh:
+        return zh
+    src_up = (src or "").upper()
+
+    def _repl(m):
+        tok = m.group(0)
+        return tok if tok.upper() in src_up else ""
+
+    out = re.sub(r"[A-Za-z]{2,}", _repl, zh)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    return out or zh
+
+
+def extra_numbers(zh: str, src: str) -> List[str]:
+    """译文里出现了原文没有的数字（模型擅自加数字），返回多余数字列表。"""
+    allowed = {n.replace(",", ".") for n in _NUM_RE.findall(src or "")}
+    # 原文的英文数词（TWO NOS. / ONE BAR）翻成 "2 个 / 1 根" 是合理数字，不算擅加
+    for w in re.findall(r"[A-Za-z]+", (src or "").lower()):
+        if w in _EN_NUM_WORDS:
+            allowed.add(_EN_NUM_WORDS[w])
+    return sorted({n.replace(",", ".") for n in _NUM_RE.findall(zh or "")} - allowed)
+
+
+# ----------------------------------------------------------------------
+# 术语记忆库（JSON 落盘：同一短语全项目译法统一，重跑零成本）
+# ----------------------------------------------------------------------
+class TranslationMemory:
+    def __init__(self, path: str = "", glossary: Optional[Dict] = None):
+        self.path = path
+        self._lock = threading.Lock()
+        self.data: Dict[str, str] = {}
+        self.glossary: Dict[str, str] = {}
+        if glossary:
+            for k, v in glossary.items():
+                self.glossary[self._key(k)] = v
+        if path and os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    self.data = json.load(f)
+            except Exception:
+                self.data = {}
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").strip().upper())
+
+    def lookup(self, text: str) -> Optional[str]:
+        k = self._key(text)
+        if k in self.glossary:
+            return self.glossary[k]
+        return self.data.get(k)
+
+    def remember(self, text: str, translation: str) -> None:
+        if not translation:
+            return
+        with self._lock:
+            self.data[self._key(text)] = translation
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            with self._lock:
+                snapshot = json.dumps(self.data, ensure_ascii=False, indent=1)
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(snapshot)
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------
+# API 调用 + 返回校验
+# ----------------------------------------------------------------------
+def _build_prompt(texts: List[str], profession: str, glossary: Dict) -> str:
+    gloss_lines = "\n".join(f"{k} = {v}" for k, v in glossary.items())
+    parts = [
+        f"你是资深{profession}工程翻译，按国内工程图纸标注习惯英译中。",
+        "数字、单位、尺寸、符号、图号、代号原样保留，不得改动或新增数字。",
+        "译文中用 ⟨1⟩ ⟨2⟩ 占位符代表数字，位置和数量必须与原文一致。",
+        "译文简洁：短标注用工程短语，完整句子/多行说明请译成通顺专业的中文句子。",
+        "公司名、版权、地址、标语返回空译文。",
+        "严格按编号输出「编号. 译文」，不要解释、不要额外编号。",
+    ]
+    if gloss_lines:
+        parts.append(f"术语统一按下表，不得自创：\n{gloss_lines}")
+    parts.append("\n待翻译内容：\n")
+    parts += [f"{i + 1}. {t}" for i, t in enumerate(texts)]
+    return "\n".join(parts)
+
+
+def _parse_answer(content: str) -> Dict[int, str]:
+    got: Dict[int, str] = {}
+    for line in (content or "").splitlines():
+        m = re.match(r"^\s*(\d+)\s*[.、:：]\s*(.*)$", line)
+        if m:
+            got[int(m.group(1))] = m.group(2).strip()
+    return got
+
+
+def translate_batch(
+    texts: List[str],
+    config: Dict,
+    memory: Optional[TranslationMemory] = None,
+    lenient: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """
+    批量翻译。返回 (译文列表, 问题清单)。
+    - 命中记忆库直接返回；
+    - 未命中走 API，编号不全/占位符对不上/多出数字 → 计入问题清单，不硬用；
+    - 指数退避重试。
+    """
+    cfg = validate_config(config)
+    problems: List[str] = []
+    results: List[str] = [""] * len(texts)
+
+    # 1. 先查记忆库
+    todo_idx: List[int] = []
+    for i, t in enumerate(texts):
+        cached = memory.lookup(t) if memory else None
+        if cached is not None:
+            results[i] = cached
+        else:
+            todo_idx.append(i)
+
+    if not todo_idx:
+        return results, problems
+
+    # 2. 带占位符保护送 API
+    protected: List[str] = []
+    nums_list: List[List[str]] = []
+    for i in todo_idx:
+        p, nums = protect_numbers(texts[i])
+        protected.append(p)
+        nums_list.append(nums)
+
+    headers = {
+        "Authorization": f"Bearer {cfg['volc_api_key']}",
+        "Content-Type": "application/json",
+    }
+
+    last_err: Optional[Exception] = None
+    answer: Dict[int, str] = {}
+    for attempt in range(cfg["api_max_retries"] + 1):
+        try:
+            payload = {
+                "model": cfg["volc_endpoint_id"],
+                "messages": [{
+                    "role": "user",
+                    "content": _build_prompt(protected, cfg["profession"], cfg["glossary"]),
+                }],
+                "temperature": 0.1,
+                "max_tokens": 2048,
+            }
+            resp = requests.post(
+                cfg["volc_base_url"].rstrip("/") + "/chat/completions",
+                headers=headers, json=payload, timeout=cfg["api_timeout"],
+            )
+            resp.raise_for_status()
+            rj = resp.json()
+            record_usage(rj.get("usage"))
+            content = rj["choices"][0]["message"]["content"] or ""
+            answer = _parse_answer(content)
+            if set(range(1, len(protected) + 1)).issubset(answer.keys()):
+                break
+            raise ValueError("API 返回编号不完整")
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt < cfg["api_max_retries"]:
+                time.sleep(2 ** attempt)
+
+    if last_err is not None and not answer:
+        problems.append(f"API 翻译失败：{last_err}")
+        return results, problems
+
+    # 3. 逐条校验 + 还原数字
+    for local, orig_idx in enumerate(todo_idx, start=1):
+        zh = answer.get(local, "").strip()
+        src = protected[local - 1]
+        nums = nums_list[local - 1]
+
+        bad_ph = missing_placeholders(src, zh)
+        if bad_ph:
+            problems.append(f"[{orig_idx + 1}] 占位符缺失 {bad_ph}：{texts[orig_idx]!r}")
+            continue
+        extra = extra_numbers(restore_numbers(zh, nums), texts[orig_idx])
+        if extra and not lenient:
+            problems.append(f"[{orig_idx + 1}] 译文多出数字 {extra}：{texts[orig_idx]!r}")
+            continue
+
+        zh = strip_stray_latin(restore_numbers(zh, nums), texts[orig_idx])
+        results[orig_idx] = zh
+        if memory:
+            memory.remember(texts[orig_idx], zh)
+
+    if memory:
+        memory.save()
+    return results, problems
+
+
+def split_batches(items: List, size: int):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
+                      limit: int = 300) -> Dict[str, str]:
+    """
+    从「原文 → 译文」里挑出像专业术语的短词（1~4 个词、无标点、非句子），
+    并入自动术语表文件 glossary_auto.json。下次翻译会带着这些术语去提示模型，
+    既统一译法又更快。返回本次新增的术语。
+    """
+    def _is_term(src: str, zh: str) -> bool:
+        s = (src or "").strip()
+        z = (zh or "").strip()
+        if not s or not z or len(z) > 16 or len(s) > 45:
+            return False
+        words = s.split()
+        if not (1 <= len(words) <= 4):
+            return False
+        if re.search(r"[\u4e00-\u9fff]", s):
+            return False
+        if re.search(r"[.,;:!?()\[\]{}\"“”/\\]", s):
+            return False
+        low = " " + s.lower() + " "
+        for bad in (" shall ", " must ", " may ", " will ", " is ", " are ", " be ",
+                    " to ", " and ", " of ", " for ", " with ", " the ", " this ", " that "):
+            if bad in low:
+                return False
+        caps = sum(1 for w in words if w.isupper() or (w[:1].isupper()))
+        return caps >= max(1, int(len(words) * 0.6 + 0.999))
+
+    added: Dict[str, str] = {}
+    for src, zh in (new_pairs or {}).items():
+        if not isinstance(src, str) or not isinstance(zh, str):
+            continue
+        if _is_term(src, zh):
+            added[src.strip().upper()] = zh.strip()
+    if not added or not glossary_path:
+        return added
+
+    data: Dict[str, str] = {}
+    if os.path.isfile(glossary_path):
+        try:
+            with open(glossary_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    fresh: Dict[str, str] = {}
+    for k, v in added.items():
+        if k not in data and len(data) < limit:
+            data[k] = v
+            fresh[k] = v
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(glossary_path)), exist_ok=True)
+        with open(glossary_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+    return fresh
+
+
+def translate_batches_parallel(batches: List[List[str]], config: Dict,
+                               memory: Optional[TranslationMemory] = None,
+                               on_done: Optional[callable] = None
+                               ) -> Tuple[List[List[str]], List[str]]:
+    """
+    多批并发翻译（同时发 concurrency 条请求，明显快于串行）。
+    返回 (与 batches 对齐的译文列表, 问题清单)。on_done(已完成批数, 总批数, 本批条数) 在主线程回调。
+    """
+    cfg = validate_config(config)
+    results: List[List[str]] = [[] for _ in batches]
+    problems: List[str] = []
+    if not batches:
+        return results, problems
+
+    workers = max(1, min(cfg["concurrency"], len(batches)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        fut_map = {ex.submit(translate_batch, list(b), cfg, memory): i
+                   for i, b in enumerate(batches)}
+        for done_n, fut in enumerate(as_completed(fut_map), 1):
+            i = fut_map[fut]
+            try:
+                tr, prob = fut.result()
+            except Exception as e:  # noqa: BLE001
+                tr, prob = [""] * len(batches[i]), [f"批次异常：{e}"]
+            results[i] = tr
+            problems.extend(prob)
+            if on_done:
+                try:
+                    on_done(done_n, len(batches), len(batches[i]))
+                except Exception:
+                    pass
+    return results, problems
+
+
+# ----------------------------------------------------------------------
+# 排版避让 + 字号分级
+# ----------------------------------------------------------------------
+@dataclass
+class Box:
+    x0: float
+    y_bottom: float
+    x1: float
+    y_top: float
+
+    def overlaps(self, other: "Box", tolerance: float = 0.0) -> bool:
+        return not (
+            self.x1 <= other.x0 + tolerance or self.x0 >= other.x1 - tolerance
+            or self.y_top <= other.y_bottom + tolerance
+            or self.y_bottom >= other.y_top - tolerance
+        )
+
+
+def fit_font_size(natural: float, min_f: float, max_f: float) -> float:
+    """三级适配第 1 级：把自然字号夹到 [下限, 上限]。"""
+    return max(min_f, min(max_f, natural))
+
+
+def shrink_step(fs: float, min_f: float, factor: float = 0.85) -> float:
+    """三级适配第 2/3 级：等比缩小，不到可读下限就停。"""
+    return max(min_f, fs * factor)
+
+
+def find_slot(
+    block: Box,
+    text_width: float,
+    font_size: float,
+    page_w: float,
+    page_h: float,
+    obstacles: List[Box],
+    placed: List[Box],
+    gap: float,
+    margin: float,
+    prefer: str = "right",
+) -> Optional[Tuple[float, float, Box]]:
+    """
+    找落点：按 prefer 指定首选方向，其余方向依次兜底。
+    边界外、压原文障碍、压已放译文都跳过。返回 (x, baseline, 落点矩形)。
+    """
+    h = font_size
+    right = (block.x1 + gap, block.y_bottom)
+    below = (block.x0, block.y_bottom - gap - h)
+    above = (block.x0, block.y_top + gap + h * 0.2)
+    left = (block.x0 - gap - text_width, block.y_bottom)
+
+    order = {"right": [right, below, above, left],
+             "above": [above, right, below, left],
+             "below": [below, right, above, left]}
+    candidates = order.get(prefer, [right, below, above, left])
+
+    for x, baseline in candidates:
+        box = Box(x, baseline - h * 0.2, x + text_width, baseline + h * 0.8)
+        if box.x0 < margin or box.x1 > page_w - margin:
+            continue
+        if box.y_bottom < margin or box.y_top > page_h - margin:
+            continue
+        if any(box.overlaps(o) for o in obstacles):
+            continue
+        if any(box.overlaps(p) for p in placed):
+            continue
+        return x, baseline, box
+    return None
+
+
+# ----------------------------------------------------------------------
+# QA 报告（实证清单：不漏、不压、数字对得上）
+# ----------------------------------------------------------------------
+@dataclass
+class QAReport:
+    total: int = 0
+    unique: int = 0
+    translated: int = 0
+    skipped: int = 0
+    placed: int = 0
+    no_slot: int = 0
+    problems: List[str] = field(default_factory=list)
+    extra: Dict = field(default_factory=dict)
+
+    def add_problem(self, msg: str) -> None:
+        self.problems.append(msg)
+
+    def summary(self) -> Dict:
+        return {
+            "待翻译": self.total,
+            "去重后唯一文本": self.unique,
+            "已翻译": self.translated,
+            "跳过/空译文": self.skipped,
+            "已落图": self.placed,
+            "无空位": self.no_slot,
+            "问题条数": len(self.problems),
+            "问题清单": self.problems,
+        }
+
+    def text(self) -> str:
+        s = self.summary()
+        lines = [f"{k}: {v}" for k, v in s.items() if k != "问题清单"]
+        if self.problems:
+            lines.append("问题清单:")
+            lines += [f"  - {p}" for p in self.problems]
+        return "\n".join(lines)
