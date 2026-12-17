@@ -82,6 +82,61 @@ def _draw_dxf(ax, doc, bbox=None, show_text=True, layout_name: Optional[str] = N
     ax.set_axis_off()
 
 
+def export_dxf_to_pdf(dxf_path: str, pdf_path: str, layout_name: Optional[str] = None) -> str:
+    """把翻译版 DXF 导出为矢量 PDF（整张图纸：含图框、图签、布局视口里的模型内容及红色中文译文）。"""
+    from ezdxf.addons.drawing import RenderContext, Frontend
+    from ezdxf.addons.drawing.pymupdf import PyMuPdfBackend
+    from ezdxf.addons.drawing import layout as dlayout
+    from ezdxf import bbox as _bbox
+
+    doc = ezdxf.readfile(dxf_path, errors="ignore")
+    lay = None
+    if layout_name:
+        try:
+            lay = doc.layouts.get(layout_name)
+        except Exception:
+            lay = None
+    if lay is None:
+        # 优先有内容的图纸空间布局（图框+视口），没有再用模型空间
+        best, best_n = None, 0
+        try:
+            for l in doc.layouts:
+                if getattr(l, "name", "") == "Model":
+                    continue
+                n = sum(1 for e in l if e.is_alive and e.dxftype() != "VIEWPORT")
+                if n > best_n:
+                    best, best_n = l, n
+        except Exception:
+            best = None
+        lay = best if best is not None else doc.modelspace()
+
+    # 取内容范围算页面长宽比（页面宽度按 A1 841mm 或 A2 594mm 归一）
+    w, h = 841.0, 594.0
+    try:
+        ext = _bbox.extents([e for e in lay if e.is_alive and e.dxftype() != "VIEWPORT"])
+        if not ext.has_data:
+            ext = _bbox.extents(lay)
+        if ext.has_data and ext.size.x > 0 and ext.size.y > 0:
+            bw, bh = float(ext.size.x), float(ext.size.y)
+            if bw >= bh:
+                w, h = 841.0, 841.0 * bh / bw
+            else:
+                w, h = 594.0 * bw / bh, 594.0
+    except Exception:
+        pass
+
+    ctx = RenderContext(doc)
+    backend = PyMuPdfBackend()
+    fe = Frontend(ctx, backend)
+    fe.draw_layout(lay, finalize=True)
+    page = dlayout.Page(w, h, dlayout.Units.mm, dlayout.Margins(0, 0, 0, 0))
+    pdf_bytes = backend.get_pdf_bytes(page, settings=dlayout.Settings(fit_page=True))
+    os.makedirs(os.path.dirname(os.path.abspath(pdf_path)), exist_ok=True)
+    with open(pdf_path, "wb") as f:
+        f.write(pdf_bytes)
+    return pdf_path
+
+
 def render_dxf_png(dxf_path: str, png_path: str,
                    bbox: Optional[Tuple[float, float, float, float]] = None,
                    width_px: int = 1400, dpi: int = 110) -> str:
