@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""DXF 图纸翻译：TEXT / MTEXT / 块内文字，译文叠加到独立图层，原文不改。"""
+"""DXF 图纸翻译：TEXT / MTEXT / 块内文字（递归）/ 模型空间与图纸空间布局，译文叠加到独立图层，原文不改。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from .core import (
 )
 
 TRANSLATION_LAYER = "CN_TRANSLATION"
+MAX_BLOCK_DEPTH = 8
 
 
 def repair_libredwg_dxf(path: str) -> bool:
@@ -73,6 +74,31 @@ def repair_libredwg_dxf(path: str) -> bool:
         return False
 
 
+def fix_broken_materials(doc) -> None:
+    """LibreDWG 输出的 MATERIAL 对象可能缺失，ezdxf 保存时报 'str' object has no attribute 'dxf'。
+    清掉失效引用并重建标准材质，保证另存不报错。"""
+    try:
+        m = doc.materials
+        od = m.object_dict
+        broken = []
+        for k in list(od.keys()):
+            try:
+                v = od.get(k)
+            except Exception:  # noqa: BLE001
+                v = None
+            if not hasattr(v, "dxf"):
+                broken.append(k)
+        for k in broken:
+            try:
+                od.discard(k)
+            except Exception:  # noqa: BLE001
+                pass
+        if broken:
+            m.create_required_entries()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _mtext_plain(entity) -> str:
     """MTEXT 取纯文本：去掉 {\\fArial|...;...} 这类格式码。"""
     try:
@@ -94,73 +120,87 @@ def _bbox(x: float, y: float, h: float, w: float, rot: float) -> Box:
     return Box(x, y, x + w, y + h)
 
 
+def _iter_layouts(doc):
+    """模型空间 + 非空的图纸空间布局（Revit 等导出的 DWG 图面经常在 Layout1 等布局里）。"""
+    yield doc.modelspace()
+    try:
+        layouts = list(doc.layouts)
+    except Exception:  # noqa: BLE001
+        layouts = []
+    for layout in layouts:
+        if getattr(layout, "name", "") == "Model":
+            continue
+        try:
+            if len(layout) > 0:
+                yield layout
+        except Exception:  # noqa: BLE001
+            continue
+
+
 def collect_entities(doc, skip_layers, include_blocks: bool = True) -> List[dict]:
     """
-    收集模型空间内文字实体：
+    收集所有布局（模型空间 + 图纸空间）内文字实体：
     - TEXT / MTEXT（顶层）
     - INSERT 的 ATTRIB 属性文字
-    - INSERT 的块内 TEXT / MTEXT（virtual_entities 变换到世界坐标）
-    返回描述字典列表。同时统计全部文字实体（含不翻译的）。
+    - INSERT 的块内 TEXT / MTEXT（递归展开 virtual_entities，已变换到所在布局坐标）
+    每个条目带 "layout"（所属布局对象）与 "layout_name"。
     """
-    msp = doc.modelspace()
     items: List[dict] = []
     skip = {str(s).upper() for s in skip_layers}
 
-    def add(kind: str, text: str, x: float, y: float, height: float,
-            rotation: float, layer: str, entity=None, color: int = 7):
+    def add(kind, text, x, y, height, rotation, layer, layout, entity=None, color=7):
         text = clean_dxf_text(text)
+        if not text.strip():
+            return
         items.append({
             "kind": kind, "entity": entity, "text": text,
             "x": x, "y": y, "height": max(float(height or 1.0), 0.01),
             "rotation": float(rotation or 0.0), "layer": layer, "color": color,
+            "layout": layout, "layout_name": getattr(layout, "name", "Model"),
         })
 
-    for entity in msp:
-        etype = entity.dxftype()
-        layer = entity.dxf.layer
-        if etype == "TEXT":
-            if layer.upper() in skip:
-                continue
-            ins = entity.dxf.insert
-            add("TEXT", entity.dxf.text, ins.x, ins.y, entity.dxf.height,
-                entity.dxf.get("rotation", 0), layer, entity, entity.dxf.color)
-        elif etype == "MTEXT":
-            if layer.upper() in skip:
-                continue
-            ins = entity.dxf.insert
-            add("MTEXT", _mtext_plain(entity), ins.x, ins.y, entity.dxf.char_height,
-                entity.dxf.get("rotation", 0), layer, entity, entity.dxf.color)
-        elif etype == "INSERT":
-            if layer.upper() in skip:
-                continue
-            # 1) 属性文字 ATTRIB
+    def walk(container, layout, depth):
+        for entity in container:
             try:
-                for attrib in entity.attribs:
-                    ins = attrib.dxf.insert
-                    add("ATTRIB", attrib.dxf.text, ins.x, ins.y, attrib.dxf.height,
-                        attrib.dxf.get("rotation", entity.dxf.get("rotation", 0)),
-                        attrib.dxf.layer if attrib.dxf.layer != "0" else layer,
-                        attrib, attrib.dxf.color)
-            except Exception:
-                pass
-            # 2) 块内文字（虚拟实体，已按插入点/缩放/旋转变换）
-            if not include_blocks:
+                etype = entity.dxftype()
+            except Exception:  # noqa: BLE001
                 continue
-            try:
-                for virt in entity.virtual_entities():
-                    vt = virt.dxftype()
-                    if vt == "TEXT":
-                        ins = virt.dxf.insert
-                        add("BLOCK_TEXT", virt.dxf.text, ins.x, ins.y,
-                            virt.dxf.height, virt.dxf.get("rotation", 0),
-                            layer, None, entity.dxf.color)
-                    elif vt == "MTEXT":
-                        ins = virt.dxf.insert
-                        add("BLOCK_MTEXT", _mtext_plain(virt), ins.x, ins.y,
-                            virt.dxf.char_height, virt.dxf.get("rotation", 0),
-                            layer, None, entity.dxf.color)
-            except Exception:
-                continue
+            layer = entity.dxf.layer
+            if etype == "TEXT":
+                if layer.upper() in skip:
+                    continue
+                ins = entity.dxf.insert
+                add("TEXT", entity.dxf.text, ins.x, ins.y, entity.dxf.height,
+                    entity.dxf.get("rotation", 0), layer, layout, entity, entity.dxf.color)
+            elif etype == "MTEXT":
+                if layer.upper() in skip:
+                    continue
+                ins = entity.dxf.insert
+                add("MTEXT", _mtext_plain(entity), ins.x, ins.y, entity.dxf.char_height,
+                    entity.dxf.get("rotation", 0), layer, layout, entity, entity.dxf.color)
+            elif etype == "INSERT":
+                if layer.upper() in skip:
+                    continue
+                # 1) 属性文字 ATTRIB
+                try:
+                    for attrib in entity.attribs:
+                        ins = attrib.dxf.insert
+                        add("ATTRIB", attrib.dxf.text, ins.x, ins.y, attrib.dxf.height,
+                            attrib.dxf.get("rotation", entity.dxf.get("rotation", 0)),
+                            attrib.dxf.layer if attrib.dxf.layer != "0" else layer,
+                            layout, attrib, attrib.dxf.color)
+                except Exception:  # noqa: BLE001
+                    pass
+                # 2) 块内文字（递归虚拟实体，已按插入点/缩放/旋转变换）
+                if not include_blocks or depth >= MAX_BLOCK_DEPTH:
+                    continue
+                try:
+                    walk(list(entity.virtual_entities()), layout, depth + 1)
+                except Exception:  # noqa: BLE001
+                    continue
+
+    for layout in _iter_layouts(doc):
+        walk(layout, layout, 0)
 
     for it in items:
         it["w"] = estimate_width(it["text"], it["height"])
@@ -168,10 +208,11 @@ def collect_entities(doc, skip_layers, include_blocks: bool = True) -> List[dict
     return items
 
 
-def collect_line_obstacles(doc, thickness: float) -> List[Box]:
-    """把水平/竖直线（表格线、图框线）也当成障碍，防止译文跨过表格线。"""
+def collect_line_obstacles(layout, thickness: float) -> List[Box]:
+    """把水平/竖直线（表格线、图框线，含块内线）当成障碍，防止译文跨过表格线。"""
     boxes: List[Box] = []
-    for e in doc.modelspace():
+
+    def add_line(e):
         try:
             t = e.dxftype()
             if t == "LINE":
@@ -193,9 +234,41 @@ def collect_line_obstacles(doc, thickness: float) -> List[Box]:
                     elif abs(a[0] - b[0]) <= 1e-6:
                         boxes.append(Box(a[0] - thickness, min(a[1], b[1]),
                                          a[0] + thickness, max(a[1], b[1])))
-        except Exception:
-            continue
+        except Exception:  # noqa: BLE001
+            pass
+
+    def walk(container, depth):
+        for e in container:
+            try:
+                t = e.dxftype()
+            except Exception:  # noqa: BLE001
+                continue
+            if t in ("LINE", "LWPOLYLINE"):
+                add_line(e)
+            elif t == "INSERT" and depth < MAX_BLOCK_DEPTH:
+                try:
+                    walk(list(e.virtual_entities()), depth + 1)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    walk(layout, 0)
     return boxes
+
+
+def _bounds_of(boxes: List[Box], min_pad: float = 2.0) -> Tuple[float, float, float, float]:
+    """从一堆包围盒估算所在布局的图面范围（四周留 3% 余量，至少 min_pad+1）。"""
+    if not boxes:
+        return (0.0, 0.0, 1e7, 1e7)
+    x0 = min(b.x0 for b in boxes)
+    y0 = min(b.y_bottom for b in boxes)
+    x1 = max(b.x1 for b in boxes)
+    y1 = max(b.y_top for b in boxes)
+    pad = max(0.03 * max(x1 - x0, y1 - y0, 1.0), min_pad + 1.0)
+    return (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+
+
+def _shift_box(b: Box, dx: float, dy: float) -> Box:
+    return Box(b.x0 + dx, b.y_bottom + dy, b.x1 + dx, b.y_top + dy)
 
 
 def _translate_unique(items: List[dict], cfg: Dict, memory: TranslationMemory,
@@ -222,7 +295,7 @@ def _translate_unique(items: List[dict], cfg: Dict, memory: TranslationMemory,
 
     def _on_done(done_n, total_n, _size):
         frac = 0.05 + 0.8 * done_n / max(1, total_n)
-        msg = (f"   翻译进度 {done_n}/{total_n} 批完成"
+        msg = (f"  翻译进度 {done_n}/{total_n} 批完成"
                f"（已用时 {time.time() - t0:.0f} 秒）")
         logs.append(msg)
         if progress_cb:
@@ -240,7 +313,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 ) -> Tuple[QAReport, List[str]]:
     """
     处理单个 DXF。返回 QA 报告和日志列表。
-    译文写进独立图层 CN_TRANSLATION（红色），不改任何原图元。
+    模型空间和图纸空间布局都会处理；译文写进各布局的独立图层 CN_TRANSLATION（红色），不改原图元。
     """
     cfg = validate_config(config)
     logs: List[str] = []
@@ -286,12 +359,17 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 items.append(it)
     qa.total = len(items)
     qa.extra["all_text"] = len(all_items)
-    log(f"全部文字实体 {len(all_items)} 处，其中待翻译 {len(items)} 处", 0.02)
+    _lay_names = sorted({it["layout_name"] for it in all_items})
+    _msp_n = sum(1 for it in all_items if it["layout_name"] == "Model")
+    _ps_n = len(all_items) - _msp_n
+    log(f"全部文字实体 {len(all_items)} 处（模型空间 {_msp_n}、图纸空间 {_ps_n}，布局：{', '.join(_lay_names)}），"
+        f"其中待翻译 {len(items)} 处", 0.02)
 
     memory = TranslationMemory(cfg.get("cache_path", ""), cfg["glossary"])
 
     if not items:
         try:
+            fix_broken_materials(doc)
             doc.saveas(output_path)
             log("无待翻译内容，已原样保存")
         except Exception as e:  # noqa: BLE001
@@ -306,38 +384,43 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         qa.add_problem(p)
 
     log("正在排版落图…", 0.86)
-    msp = doc.modelspace()
     if TRANSLATION_LAYER not in doc.layers:
         doc.layers.add(TRANSLATION_LAYER, color=1)   # 红色，方便对照
     else:
         try:
             doc.layers.get(TRANSLATION_LAYER).color = 1
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
-    # 所有文字实体都是障碍（含不翻译的纯数字/代号），译文不得压上去
-    text_obstacles: List[Box] = [it["box"] for it in all_items]
-    # 表格线、图框线也算障碍（粗 3% 字高），优先不跨线
-    line_obstacles: List[Box] = []
-    if items and cfg.get("avoid_lines", True):
-        hs = sorted(it["height"] for it in items)
-        thickness = max(1.0, 0.03 * hs[len(hs) // 2])
-        line_obstacles = collect_line_obstacles(doc, thickness)
-    obstacles: List[Box] = text_obstacles + line_obstacles
+    # 按布局分组：每个布局单独算障碍、已放译文、图面边界
+    by_layout: Dict[int, dict] = {}
+    for it in all_items:
+        key = id(it["layout"])
+        by_layout.setdefault(key, {"layout": it["layout"], "items": [], "lines": [], "placed": []})
+        by_layout[key]["items"].append(it)
+
+    hs_all = sorted(it["height"] for it in items)
+    thickness = max(1.0, 0.03 * hs_all[len(hs_all) // 2]) if hs_all else 1.0
+    for grp in by_layout.values():
+        if cfg.get("avoid_lines", True):
+            try:
+                grp["lines"] = collect_line_obstacles(grp["layout"], thickness)
+            except Exception:  # noqa: BLE001
+                grp["lines"] = []
+        txt_boxes = [it["box"] for it in grp["items"]]
+        margin = max(cfg["page_margin"], 0.0)
+        bx0, by0, bx1, by1 = _bounds_of(txt_boxes + grp["lines"], margin)
+        # find_slot 以 (0,0) 为页面左上角：整组坐标平移到布局范围起点，算完再平移回去
+        dx, dy = -bx0, -by0
+        grp["offset"] = (bx0, by0)
+        grp["page_w"], grp["page_h"] = bx1 - bx0, by1 - by0
+        grp["text_obstacles"] = [_shift_box(b, dx, dy) for b in txt_boxes]
+        grp["lines"] = [_shift_box(b, dx, dy) for b in grp["lines"]]
+        for it in grp["items"]:
+            it["box_local"] = _shift_box(it["box"], dx, dy)
+
     placed: List[Box] = []
     crossed = 0
-
-    # 页面边界：取图面范围，兜底一个很大的值
-    try:
-        emin = doc.header.get("$EXTMIN")
-        emax = doc.header.get("$EXTMAX")
-        page_x0, page_y0 = float(emin[0]), float(emin[1])
-        page_x1, page_y1 = float(emax[0]), float(emax[1])
-    except Exception:
-        page_x0, page_y0, page_x1, page_y1 = 0.0, 0.0, 1e7, 1e7
-    page_w = page_x1 if page_x1 > 0 else 1e7
-    page_h = page_y1 if page_y1 > 0 else 1e7
-    margin = max(cfg["page_margin"], 0.0)
 
     for it in items:
         src_key = (it.get("tr_text") or it["text"])
@@ -346,10 +429,17 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             qa.skipped += 1
             continue
 
+        grp = by_layout[id(it["layout"])]
+        line_obstacles = grp["lines"]
+        text_obstacles = grp["text_obstacles"]
+        placed = grp["placed"]
+        obstacles: List[Box] = text_obstacles + line_obstacles
+        page_w, page_h = grp["page_w"], grp["page_h"]
+        off_x, off_y = grp["offset"]
+        local_box = it["box_local"]
+
         natural = it["height"] * cfg["font_height_ratio"]
         min_fs = natural * cfg["dxf_min_font_ratio"]
-        fs = natural
-        tw = estimate_width(zh, fs)
 
         prefer = cfg["translate_mode"] if cfg["translate_mode"] in {"right", "above"} else "right"
         # 尝试顺序：避开表格线 → 缩一档仍避线 → 放弃避线保原字号 → 放弃避线并逐档缩字到下限
@@ -368,8 +458,8 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         crossing = False
         for cand_fs, obs, is_cross in attempts:
             tw = estimate_width(zh, cand_fs)
-            slot = find_slot(it["box"], tw, cand_fs, page_w, page_h, obs, placed,
-                             cfg["text_gap"], margin, prefer=prefer)
+            slot = find_slot(local_box, tw, cand_fs, page_w, page_h, obs, placed,
+                             cfg["text_gap"], cfg["page_margin"], prefer=prefer)
             if slot is not None:
                 fs = cand_fs
                 crossing = is_cross
@@ -382,15 +472,17 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             qa.add_problem(f"无空位放置：{it['text']!r}")
             continue
 
-        x, baseline, box = slot
-        placed.append(box)
+        lx, lbaseline, lbox = slot
+        x, baseline, box = lx + off_x, lbaseline + off_y, _shift_box(lbox, off_x, off_y)
+        placed.append(lbox)
 
         if (cfg["translate_mode"] == "replace" and it["entity"] is not None
                 and it["kind"] == "TEXT" and src_key.strip() == it["text"].strip()):
             it["entity"].dxf.text = zh
             it["entity"].dxf.height = fs
         else:
-            new_ent = msp.add_text(zh, dxfattribs={
+            lay = it["layout"]
+            new_ent = lay.add_text(zh, dxfattribs={
                 "height": fs,
                 "layer": TRANSLATION_LAYER,
                 "rotation": it["rotation"],
@@ -401,6 +493,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         qa.placed += 1
 
     try:
+        fix_broken_materials(doc)
         doc.saveas(output_path)
         log(f"已落图 {qa.placed} 处（其中跨线 {crossed} 处），无空位 {qa.no_slot} 处，跳过 {qa.skipped} 处", 0.98)
     except Exception as e:  # noqa: BLE001
