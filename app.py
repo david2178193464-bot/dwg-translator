@@ -10,8 +10,10 @@ import os
 import tempfile
 import threading
 import time
+import zipfile
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from dwg_translator import (
     DEFAULT_CONFIG, auto_add_glossary, compare_bar_chart, convert_dwg_to_dxf,
@@ -25,6 +27,7 @@ EVIDENCE_DIR = os.path.join(OUTPUT_DIR, "evidence")
 DEFAULT_FOLDER = r"D:\沙特项目\奇迪亚\cad"
 SHARED_GLOSS_PATH = os.path.join(ROOT, "glossary_shared.json")
 GH_GLOSS_REPO_DEFAULT = "david2178193464-bot/dwg-translator"
+ZIP_MIN_FILES = 5
 
 st.set_page_config(page_title="工程图纸翻译工具", layout="wide")
 
@@ -66,14 +69,49 @@ st.markdown(
 )
 st.caption("本地运行 · 原文不改 · 译文叠加独立图层 · 自动 QA 校验")
 
-cfg_default = validate_config(DEFAULT_CONFIG)
-
-# 云端（Streamlit Community Cloud）没有本地 D 盘：输出写固定临时目录；本机仍写 output/
-IS_LOCAL_PC = os.name == "nt" and os.path.isdir(DEFAULT_FOLDER)
-RUN_DIR = OUTPUT_DIR if IS_LOCAL_PC else os.path.join(tempfile.gettempdir(), "dwg_translator_run")
-os.makedirs(RUN_DIR, exist_ok=True)
-UPLOAD_DIR = os.path.join(RUN_DIR, "uploads")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+# 全页面拖放：把文件拖到页面任意位置都直接交给上传框（Streamlit 原生只支持拖到上传框上）
+components.html(
+    """
+<script>
+(function () {
+  try {
+    var doc = window.parent.document;
+    if (doc.__dwgDropBound) return;
+    doc.__dwgDropBound = true;
+    var overlay = doc.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;display:none;'
+      + 'background:rgba(49,102,246,.12);border:3px dashed #3166f6;'
+      + 'align-items:center;justify-content:center;font-size:26px;color:#1d4ed8;'
+      + 'font-weight:700;pointer-events:none';
+    overlay.textContent = '松开鼠标即可上传图纸';
+    doc.body.appendChild(overlay);
+    function show(e) { e.preventDefault(); overlay.style.display = 'flex'; }
+    function hide() { overlay.style.display = 'none'; }
+    doc.addEventListener('dragenter', show);
+    doc.addEventListener('dragover', show);
+    doc.addEventListener('dragleave', function (e) {
+      if (!e.relatedTarget) hide();
+    });
+    doc.addEventListener('drop', function (e) {
+      hide();
+      try {
+        var files = e.dataTransfer && e.dataTransfer.files;
+        if (!files || !files.length) return;
+        var inputs = doc.querySelectorAll('input[type=file]');
+        if (!inputs.length) return;
+        var input = inputs[0];
+        var dt = new DataTransfer();
+        for (var i = 0; i < files.length; i++) dt.items.add(files[i]);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', {bubbles: true}));
+      } catch (err) {}
+    });
+  } catch (err) {}
+})();
+</script>
+""",
+    height=0,
+)
 
 
 def _secret(key: str) -> str:
@@ -134,6 +172,16 @@ def _push_shared_glossary_to_github(data: dict, token: str, repo: str) -> bool:
         return False
 
 
+cfg_default = validate_config(DEFAULT_CONFIG)
+
+# 云端（Streamlit Community Cloud）没有本地 D 盘：输出写固定临时目录；本机仍写 output/
+IS_LOCAL_PC = os.name == "nt" and os.path.isdir(DEFAULT_FOLDER)
+RUN_DIR = OUTPUT_DIR if IS_LOCAL_PC else os.path.join(tempfile.gettempdir(), "dwg_translator_run")
+os.makedirs(RUN_DIR, exist_ok=True)
+UPLOAD_DIR = os.path.join(RUN_DIR, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
 with st.sidebar:
     st.subheader("API 配置")
     api_key = st.text_input("火山方舟 API Key（每人填自己的）", type="password",
@@ -169,12 +217,18 @@ with st.sidebar:
                             help="多批同时发 API，速度约成倍加快；报错多就调小")
     height_ratio = st.slider("译文字号比例", 0.5, 1.2, cfg_default["font_height_ratio"], 0.05)
     text_gap = st.slider("译文与原文间距", 0.5, 10.0, float(cfg_default["text_gap"]), 0.5)
+    make_compare = st.checkbox("生成对比预览图", value=True,
+                               help="关闭后不渲染对比图，多文件批量翻译更快、页面更流畅")
 
     st.subheader("PDF 识别区域 / OCR")
     cover_ratio = st.slider(
         "识别宽度范围（1 = 整页，0.95 = 左侧 95%，依次往下）", 0.40, 1.0, 1.0, 0.05,
         help="1 = 整页都翻译；0.95 = 只处理页面左侧 95% 宽度（右边 5% 不识别）")
     exclude_right = round(1.0 - cover_ratio, 2)
+    title_block_only = st.checkbox(
+        "右侧图签区仅翻译图名", value=True,
+        help="勾选后由 AI 判断右侧图签/标题栏：只翻译图名（TITLE）、图纸说明；"
+             "公司名、地址、签名、日期、比例、版本、图号、项目名等一律不翻译")
     ocr_mode = st.selectbox(
         "PDF 文字识别方式", ["auto", "force", "off"],
         format_func=lambda x: {
@@ -260,11 +314,17 @@ for k, v in (auto_gloss or {}).items():
 for k, v in (shared_gloss or {}).items():
     glossary.setdefault(k, v)
 
+# 专业 + 图签规则一起写进给 AI 的角色说明里
+_prof_text = profession.strip() or "建筑工程"
+if title_block_only:
+    _prof_text += ("；右侧图签/标题栏只翻译图名（TITLE / DRAWING TITLE）与图纸说明，"
+                   "公司名、地址、签名、日期、比例、版本、图号、项目名一律不翻译")
+
 # 费用单价固定在代码里，不在界面上暴露
 run_config = {
     "volc_api_key": api_key,
     "volc_endpoint_id": endpoint,
-    "profession": profession.strip() or "建筑工程",
+    "profession": _prof_text,
     "translate_mode": mode,
     "max_texts_per_request": batch_size,
     "concurrency": concurrency,
@@ -296,11 +356,12 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
     """后台线程里跑翻译任务：rerun / 误触左侧选项不会打断它，只有「停止翻译」才会停。"""
     new_terms_all = {}
     shared = dict(job.get("shared_gloss") or {})
+    total_n = max(1, len(job["queue"]))
     for i, item in enumerate(job["queue"]):
         fname = item["name"]
         src_path = item["path"]
-        base = i / max(1, len(job["queue"]))
-        span = 1.0 / max(1, len(job["queue"]))
+        base = i / total_n
+        span = 1.0 / total_n
         try:
             if job.get("stop"):
                 raise _StopTranslation()
@@ -347,8 +408,6 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
                     new_cache = json.load(f)
                 diff = {k: v for k, v in new_cache.items()
                         if v and old_cache.get(k) != v}
-                merged_cache = dict(old_cache)
-                merged_cache.update(diff)
                 new_terms = auto_add_glossary(diff, GLOSS_AUTO_PATH)
                 for k, v in new_terms.items():
                     if k not in shared:
@@ -358,27 +417,29 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             except Exception:
                 pass
 
-            job["msg"] = f"{fname} 翻译完成，正在生成对比图…"
-            png_dir = os.path.join(RUN_DIR, f"{stem}_对比图")
-            os.makedirs(png_dir, exist_ok=True)
             compare_png = None
-            try:
-                if ext.lower() == ".dxf":
-                    compare_png = os.path.join(png_dir, "原图vs译文.png")
-                    render_dxf_compare(src_path, out_path, compare_png, width_px=1600)
-                elif ext.lower() == ".pdf":
-                    compare_png = os.path.join(png_dir, "原图vs译文.png")
-                    render_pdf_compare(src_path, out_path, compare_png)
-            except Exception:
-                pass
+            chart_png = None
+            if job.get("make_compare", True):
+                job["msg"] = f"{fname} 翻译完成，正在生成对比图…"
+                png_dir = os.path.join(RUN_DIR, f"{stem}_对比图")
+                os.makedirs(png_dir, exist_ok=True)
+                try:
+                    if ext.lower() == ".dxf":
+                        compare_png = os.path.join(png_dir, "原图vs译文.png")
+                        render_dxf_compare(src_path, out_path, compare_png, width_px=1600)
+                    elif ext.lower() == ".pdf":
+                        compare_png = os.path.join(png_dir, "原图vs译文.png")
+                        render_pdf_compare(src_path, out_path, compare_png)
+                except Exception:
+                    compare_png = None
 
-            chart_png = os.path.join(png_dir, "数据对比.png")
-            labels = ["待翻译", "去重唯一", "已翻译", "已落图", "无空位", "问题数"]
-            values = [qa.total, qa.unique, qa.translated, qa.placed, qa.no_slot, len(qa.problems)]
-            try:
-                bar_chart(labels, values, chart_png, title=f"{fname} 翻译结果统计")
-            except Exception:
-                chart_png = None
+                chart_png = os.path.join(png_dir, "数据对比.png")
+                labels = ["待翻译", "去重唯一", "已翻译", "已落图", "无空位", "问题数"]
+                values = [qa.total, qa.unique, qa.translated, qa.placed, qa.no_slot, len(qa.problems)]
+                try:
+                    bar_chart(labels, values, chart_png, title=f"{fname} 翻译结果统计")
+                except Exception:
+                    chart_png = None
 
             job["results"].append({
                 "name": fname, "out_path": out_path, "qa": qa, "logs": logs,
@@ -394,6 +455,20 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             job["error"] += f"{fname} 处理失败：{e}\n"
         job["done_n"] = i + 1
 
+    # 任务结束：打包 ZIP（文件数 ≥ ZIP_MIN_FILES）
+    res_paths = [r["out_path"] for r in job["results"]
+                 if r.get("out_path") and os.path.isfile(r["out_path"])]
+    if len(res_paths) >= ZIP_MIN_FILES and not job.get("stop"):
+        try:
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            zip_path = os.path.join(RUN_DIR, f"翻译结果_{stamp}.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for p in res_paths:
+                    zf.write(p, arcname=os.path.basename(p))
+            job["zip_path"] = zip_path
+        except Exception:
+            job["zip_path"] = None
+
     # 任务结束：把共享术语写回本地 / GitHub 仓库（配置了 GITHUB_TOKEN 才推送）
     if new_terms_all and not job.get("stop"):
         _save_shared_glossary_locally(shared)
@@ -408,7 +483,7 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
 # ======================================================================
 with tab_run:
     st.subheader("选择图纸")
-    uploaded = st.file_uploader("上传图纸文件（PDF / DXF / DWG，可一次选多个）",
+    uploaded = st.file_uploader("上传图纸文件（PDF / DXF / DWG，可一次选多个，也可直接拖到页面任意位置）",
                                  type=["pdf", "dxf", "dwg"], accept_multiple_files=True)
 
     queue = []
@@ -416,7 +491,7 @@ with tab_run:
     if uploaded:
         for u in uploaded:
             safe_name = os.path.basename(u.name)
-            p = os.path.join(UPLOAD_DIR, f"{int(time.time())}_{safe_name}")
+            p = os.path.join(UPLOAD_DIR, f"{int(time.time() * 1000)}_{safe_name}")
             with open(p, "wb") as f:
                 f.write(u.getvalue())
             queue.append({"name": safe_name, "path": p})
@@ -463,6 +538,7 @@ with tab_run:
                 "stopped": False, "error": "", "results": [], "done_n": 0,
                 "shared_gloss": dict(shared_gloss or {}),
                 "new_terms_total": {}, "gh_synced": False,
+                "make_compare": make_compare, "zip_path": None,
             }
             st.session_state["job"] = new_job
             gh_token = _secret("GITHUB_TOKEN")
@@ -480,8 +556,22 @@ with tab_run:
             st.error(job["error"])
         if job.get("stopped"):
             st.warning("已停止翻译（已完成的文件结果仍可下载）")
-        if job.get("done") and job.get("results"):
-            res = job["results"][-1]
+        results = job.get("results") or []
+        if job.get("done") and results:
+            if job.get("zip_path") and os.path.isfile(job["zip_path"]):
+                with open(job["zip_path"], "rb") as f:
+                    st.download_button(
+                        f"📦 下载全部（压缩包，共 {len(results)} 个文件）", f.read(),
+                        file_name=os.path.basename(job["zip_path"]),
+                        mime="application/zip", type="primary",
+                    )
+
+            # 每个文件独立展示：先列表选文件（默认第一个），只渲染所选文件的对比图，避免一次加载多图卡顿
+            names = [f"{i + 1}. {r['name']}" for i, r in enumerate(results)]
+            pick = st.radio("选择要查看/下载的文件", names, index=0, horizontal=True,
+                            key=f"pick_{len(results)}")
+            idx = names.index(pick) if pick in names else 0
+            res = results[idx]
             qa = res["qa"]
             st.subheader(f"结果：{res['name']}（耗时 {res['elapsed']} 秒）")
             c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -535,11 +625,18 @@ with tab_run:
             with st.expander("处理日志"):
                 st.code("\n".join(res["logs"]))
 
-            if os.path.isfile(res["out_path"]):
-                with open(res["out_path"], "rb") as f:
+            # 下载区：所有文件各自一个下载按钮，不再只给最后一个
+            st.markdown("**下载译文**")
+            for i, r in enumerate(results):
+                p = r.get("out_path", "")
+                if not p or not os.path.isfile(p):
+                    continue
+                with open(p, "rb") as f:
                     st.download_button(
-                        "下载译文文件", f.read(), file_name=os.path.basename(res["out_path"]),
+                        f"⬇️ 下载：{r['name']}（翻译版）", f.read(),
+                        file_name=os.path.basename(p),
                         mime="application/octet-stream",
+                        key=f"dl_{i}_{len(results)}",
                     )
 
 # ======================================================================
