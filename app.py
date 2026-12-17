@@ -180,8 +180,18 @@ cfg_default = validate_config(DEFAULT_CONFIG)
 IS_LOCAL_PC = os.name == "nt" and os.path.isdir(DEFAULT_FOLDER)
 RUN_DIR = OUTPUT_DIR if IS_LOCAL_PC else os.path.join(tempfile.gettempdir(), "dwg_translator_run")
 os.makedirs(RUN_DIR, exist_ok=True)
-UPLOAD_DIR = os.path.join(RUN_DIR, "uploads")
+# 上传副本放系统临时目录，同名覆盖不累积；启动时清掉 24 小时前的旧副本。
+# （之前放项目 output/uploads 且带时间戳，页面每刷新一次就复制一份，会把 C 盘塞满）
+UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "dwg_translator_uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+try:
+    _now = time.time()
+    for _fn in os.listdir(UPLOAD_DIR):
+        _fp = os.path.join(UPLOAD_DIR, _fn)
+        if os.path.isfile(_fp) and _now - os.path.getmtime(_fp) > 86400:
+            os.remove(_fp)
+except Exception:
+    pass
 
 
 with st.sidebar:
@@ -514,9 +524,12 @@ with tab_run:
     if uploaded:
         for u in uploaded:
             safe_name = os.path.basename(u.name)
-            p = os.path.join(UPLOAD_DIR, f"{int(time.time() * 1000)}_{safe_name}")
-            with open(p, "wb") as f:
-                f.write(u.getvalue())
+            data = u.getvalue()
+            p = os.path.join(UPLOAD_DIR, safe_name)
+            # 同名同大小已存在就复用，不再每次 rerun 都写一份新副本
+            if not (os.path.isfile(p) and os.path.getsize(p) == len(data)):
+                with open(p, "wb") as f:
+                    f.write(data)
             queue.append({"name": safe_name, "path": p})
     elif IS_LOCAL_PC:
         folder_path = st.text_input("或者读取本机文件夹", DEFAULT_FOLDER)
