@@ -18,7 +18,26 @@ from .core import (
 )
 
 TRANSLATION_LAYER = "CN_TRANSLATION"
+CN_TEXT_STYLE = "CN_TRANSLATION"
 MAX_BLOCK_DEPTH = 8
+
+
+def ensure_cn_text_style(doc) -> str:
+    """译文必须用带中文字形的文字样式，否则原图样式（txt.shx 等西文 SHX）会把汉字显示成 ?????。
+    统一建/改一个 TrueType 宋体样式（Windows 自带 simsun.ttc），CAD 打开即可正常显示中文。"""
+    try:
+        if CN_TEXT_STYLE in doc.styles:
+            st = doc.styles.get(CN_TEXT_STYLE)
+        else:
+            st = doc.styles.add(CN_TEXT_STYLE, font="simsun.ttc")
+        st.dxf.font = "simsun.ttc"
+        try:
+            st.dxf.bigfont = ""
+        except Exception:  # noqa: BLE001
+            pass
+        return CN_TEXT_STYLE
+    except Exception:  # noqa: BLE001
+        return "Standard"
 
 
 def repair_libredwg_dxf(path: str) -> bool:
@@ -523,6 +542,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             doc.layers.get(TRANSLATION_LAYER).color = 1
         except Exception:  # noqa: BLE001
             pass
+    cn_style = ensure_cn_text_style(doc)
 
     # 按布局分组：每个布局单独算障碍、已放译文、图面边界
     by_layout: Dict[int, dict] = {}
@@ -612,11 +632,13 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 and it["kind"] == "TEXT" and src_key.strip() == it["text"].strip()):
             it["entity"].dxf.text = zh
             it["entity"].dxf.height = fs
+            it["entity"].dxf.style = cn_style
         else:
             lay = it["layout"]
             new_ent = lay.add_text(zh, dxfattribs={
                 "height": fs,
                 "layer": TRANSLATION_LAYER,
+                "style": cn_style,
                 "rotation": it["rotation"],
             })
             new_ent.dxf.insert = (x, baseline)
