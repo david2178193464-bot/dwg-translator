@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build LibreDWG dwg2dxf
+      - name: Build LibreDWG dwg2dxf and dxf2dwg
         run: |
           set -e
           curl -sL -o /tmp/src.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.15.9622/libredwg-0.15.9622.tar.xz
@@ -24,16 +24,17 @@ jobs:
           cd /tmp/libredwg-0.15.9622
           ./configure --disable-bindings --disable-shared
           make -j$(nproc)
-          strip -s programs/dwg2dxf
+          strip -s programs/dwg2dxf programs/dxf2dwg
           mkdir -p "$GITHUB_WORKSPACE/bin"
           xz -9 -c programs/dwg2dxf > "$GITHUB_WORKSPACE/bin/dwg2dxf.xz"
+          xz -9 -c programs/dxf2dwg > "$GITHUB_WORKSPACE/bin/dxf2dwg.xz"
           ls -la "$GITHUB_WORKSPACE/bin"
 
-      - name: Commit binary into repo
+      - name: Commit binaries into repo
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bin/dwg2dxf.xz
+          git add bin/dwg2dxf.xz bin/dxf2dwg.xz
           if git diff --cached --quiet; then echo "no change"; exit 0; fi
-          git commit -m "Update prebuilt Linux dwg2dxf to LibreDWG 0.15.9622"
+          git commit -m "Update prebuilt Linux dwg2dxf & dxf2dwg to LibreDWG 0.15.9622"
           git push
