@@ -89,11 +89,44 @@ def find_oda_converter() -> str:
     return ""
 
 
-# 便携版 LibreDWG（Windows）：首次遇到 DWG 时自动下载到用户目录，之后离线可用
-LIBREDWG_CACHE_DIR = os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "dwg_translator", "libredwg")
+# 便携版 LibreDWG：
+# - Windows：首次遇到 DWG 时自动下载官方 64 位便携版到用户目录，之后离线可用；
+# - Linux / 云端（Streamlit）：优先解压仓库自带的 bin/dwg2dxf.xz（GitHub Actions 在
+#   Ubuntu 22.04 上编译的 Linux 版，不需要用户机器联网下载），缓存到临时目录。
+if os.name == "nt":
+    LIBREDWG_CACHE_DIR = os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "dwg_translator", "libredwg")
+else:
+    LIBREDWG_CACHE_DIR = os.path.join(tempfile.gettempdir(), "dwg_translator", "libredwg")
 LIBREDWG_WIN_ZIP_URL = (
     "https://github.com/LibreDWG/libredwg/releases/download/0.15.9622/libredwg-0.15.9622-win64.zip")
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _extract_bundled_libredwg(progress=None) -> str:
+    """解压仓库自带的 bin/dwg2dxf.xz（Linux 版）到缓存目录并赋可执行权限。失败返回空串。"""
+    if os.name == "nt":
+        return ""
+    xz_path = os.path.join(_REPO_ROOT, "bin", "dwg2dxf.xz")
+    if not os.path.isfile(xz_path):
+        return ""
+    try:
+        os.makedirs(LIBREDWG_CACHE_DIR, exist_ok=True)
+        dst = os.path.join(LIBREDWG_CACHE_DIR, "dwg2dxf")
+        if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
+            if progress:
+                progress("正在解压内置的 DWG 转换组件（仅首次，约 2 秒）…", 0.5)
+            import lzma
+            tmp = dst + ".tmp"
+            with lzma.open(xz_path, "rb") as fi, open(tmp, "wb") as fo:
+                shutil.copyfileobj(fi, fo, length=1024 * 1024)
+            os.replace(tmp, dst)
+            os.chmod(dst, 0o755)
+        if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+            return dst
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
 
 
 def find_libredwg_cli() -> str:
@@ -103,41 +136,62 @@ def find_libredwg_cli() -> str:
         p = shutil.which(name)
         if p:
             cands.append(p)
-    # 之前自动下载的便携版
+    # 之前自动下载/解压的便携版
     cands += glob.glob(os.path.join(LIBREDWG_CACHE_DIR, "**", "dwg2dxf.exe"), recursive=True)
     cands += glob.glob(os.path.join(LIBREDWG_CACHE_DIR, "**", "dwg2dxf"), recursive=True)
     if os.name == "nt":
         for root in (r"C:\Program Files\LibreDWG", r"C:\LibreDWG", r"C:\Program Files (x86)\LibreDWG"):
             cands += glob.glob(os.path.join(root, "**", "dwg2dxf.exe"), recursive=True)
     # 应用自带便携二进制（仓库 bin/ 目录，如有）
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
     for name in ("dwg2dxf", "dwg2dxf.exe"):
-        cands += glob.glob(os.path.join(root, "bin", "**", name), recursive=True)
+        cands += glob.glob(os.path.join(_REPO_ROOT, "bin", "**", name), recursive=True)
     for p in cands:
         if p and os.path.isfile(p):
             return p
-    return ""
+    # 最后尝试：仓库自带 bin/dwg2dxf.xz（云端 Linux 走这里，首次解压约 2 秒）
+    return _extract_bundled_libredwg()
 
 
 def ensure_libredwg_download(progress=None) -> str:
-    """Windows 电脑上没有 ODA/AutoCAD 时：自动下载 GNU LibreDWG 官方预编译版作为兜底转换器。
-    首次约 32MB，下完解压到用户目录缓存，后续直接复用。失败返回空串（不影响主流程，只影响 DWG）。"""
+    """没有现成转换器时自动获取 LibreDWG（progress 回调签名为 progress(消息, 0~1 进度)）：
+    - Linux / 云端：解压仓库自带的 bin/dwg2dxf.xz（不联网、约 2 秒）；
+    - Windows：联网下载官方 64 位便携版（约 32MB，仅首次），期间实时回报下载进度。
+    失败返回空串（不影响主流程，只影响 DWG）。"""
     found = find_libredwg_cli()
     if found:
         return found
     if os.name != "nt":
-        return ""
+        return _extract_bundled_libredwg(progress=progress)
+
+    def _report(msg, frac):
+        if progress:
+            try:
+                progress(msg, frac)
+            except TypeError:
+                progress(msg)
+
     try:
         os.makedirs(LIBREDWG_CACHE_DIR, exist_ok=True)
         zip_path = os.path.join(LIBREDWG_CACHE_DIR, "libredwg-win64.zip")
-        if progress:
-            progress("正在下载 DWG 转换组件（LibreDWG，约 32MB，仅首次）…")
+        _report("正在下载 DWG 转换组件（LibreDWG，约 32MB，仅首次）… 0%", 0.0)
         req = urllib.request.Request(LIBREDWG_WIN_ZIP_URL, headers={"User-Agent": "dwg-translator"})
         with urllib.request.urlopen(req, timeout=180) as resp, open(zip_path, "wb") as f:
-            shutil.copyfileobj(resp, f)
-        if progress:
-            progress("DWG 转换组件下载完成，正在解压…")
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    frac = min(1.0, done / total)
+                    _report(f"正在下载 DWG 转换组件… {done / 1048576:.1f} MB / "
+                            f"{total / 1048576:.1f} MB（{frac:.0%}）",
+                            0.05 + 0.85 * frac)
+                else:
+                    _report(f"正在下载 DWG 转换组件… {done / 1048576:.1f} MB", 0.45)
+        _report("DWG 转换组件下载完成，正在解压…", 0.92)
         with zipfile.ZipFile(zip_path) as zf:
             zf.extractall(LIBREDWG_CACHE_DIR)
         try:
@@ -146,6 +200,7 @@ def ensure_libredwg_download(progress=None) -> str:
             pass
     except Exception:  # noqa: BLE001
         return ""
+    _report("DWG 转换组件准备完成", 1.0)
     return find_libredwg_cli()
 
 
@@ -223,10 +278,11 @@ def dwg_converter_status() -> tuple:
     return ("", "")
 
 
-def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "") -> str:
+def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "", progress=None) -> str:
     """DWG 是闭源二进制格式，借本机免费转换器无损转成 DXF 再翻译。
 
     依次尝试：ODA File Converter → GNU LibreDWG(dwg2dxf) → AutoCAD accoreconsole。
+    progress(消息, 0~1) 用于回报转换组件的下载/解压进度。
     全都没有时给出按系统区分的安装指引。
     """
     errors = []
@@ -246,10 +302,15 @@ def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "") -> str:
             errors.append(f"ODA File Converter 失败：{e}")
 
     exe = find_libredwg_cli()
-    if not exe and os.name == "nt":
-        # 这台电脑什么都没装：首次自动联网下载官方便携版 LibreDWG（约 32MB）
-        exe = ensure_libredwg_download()
+    if not exe:
+        # 首次：Windows 联网下载官方便携版（约 32MB，带进度）；Linux/云端解压仓库自带 bin/dwg2dxf.xz
+        exe = ensure_libredwg_download(progress=progress)
     if exe:
+        if progress:
+            try:
+                progress("正在把 DWG 转成 DXF（大图约需 1~2 分钟）…", 1.0)
+            except TypeError:
+                progress("正在把 DWG 转成 DXF（大图约需 1~2 分钟）…")
         try:
             dxf = _libredwg_convert(exe, dwg_path)
             if dxf:
@@ -283,7 +344,7 @@ def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "") -> str:
                  "（opendesign.com → Downloads → ODA File Converter），"
                  "或在 AutoCAD 里把图纸另存为 DXF 再上传。")
     else:
-        guide = ("当前是网页云端/无桌面 Linux，服务器上没有 DWG 转换器，无法直接读 DWG："
-                 "请在电脑上用 AutoCAD 另存为 DXF（或导出 PDF）后上传；"
-                 "本机部署 Linux 可 `sudo apt install libredwg-tools`（或编译 LibreDWG）提供 dwg2dxf 自动识别。")
+        guide = ("当前服务器上没有可用的 DWG 转换器（云端缺 bin/dwg2dxf.xz 或解压失败）："
+                 "请在 GitHub 仓库的 Actions 里重新运行 build-linux-dwg2dxf 生成 bin/dwg2dxf.xz，"
+                 "或安装 ODA File Converter / LibreDWG；临时可在电脑上用 AutoCAD 另存为 DXF（或导出 PDF）后上传。")
     raise RuntimeError(f"DWG 无法转换：{detail}{guide}")
