@@ -7,6 +7,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -17,7 +18,8 @@ import streamlit.components.v1 as components
 
 from dwg_translator import (
     DEFAULT_CONFIG, auto_add_glossary, compare_bar_chart, convert_dwg_to_dxf,
-    process_file, render_dxf_compare, render_pdf_compare, validate_config,
+    dwg_converter_status, process_file, render_dxf_compare, render_pdf_compare,
+    validate_config,
 )
 from dwg_translator.preview import bar_chart
 
@@ -370,9 +372,11 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             suffix = validate_config(cfg)["output_suffix"]
             stem, ext = os.path.splitext(fname)
 
+            _dwg_tmp_dir = None
             if ext.lower() == ".dwg":
                 job["msg"] = f"正在把 {fname} 从 DWG 转成 DXF …"
                 src_path = convert_dwg_to_dxf(src_path)
+                _dwg_tmp_dir = os.path.dirname(src_path)
                 ext = ".dxf"
 
             os.makedirs(RUN_DIR, exist_ok=True)
@@ -448,11 +452,21 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             })
             job["shared_gloss"] = shared
             job["new_terms_total"] = new_terms_all
+            if _dwg_tmp_dir:
+                try:
+                    shutil.rmtree(_dwg_tmp_dir, ignore_errors=True)
+                except Exception:
+                    pass
         except _StopTranslation:
             job["stopped"] = True
             break
         except Exception as e:  # noqa: BLE001
             job["error"] += f"{fname} 处理失败：{e}\n"
+            if locals().get("_dwg_tmp_dir"):
+                try:
+                    shutil.rmtree(_dwg_tmp_dir, ignore_errors=True)
+                except Exception:
+                    pass
         job["done_n"] = i + 1
 
     # 任务结束：打包 ZIP（文件数 ≥ ZIP_MIN_FILES）
@@ -513,6 +527,19 @@ with tab_run:
             st.warning(f"文件夹不存在：{folder_path}（可直接上传文件）")
     else:
         st.info("请先上传图纸文件（.dxf / .pdf / .dwg），上传后点「开始翻译」")
+
+    # DWG 自动转换引擎体检：有人电脑/云端没有转换器时提前讲清楚，不要等点了开始才报错
+    if any(q["name"].lower().endswith(".dwg") for q in queue):
+        _eng, _exe = dwg_converter_status()
+        if _eng:
+            st.caption(f"检测到 DWG 转换引擎：{_eng}（DWG 会先自动转 DXF 再翻译）")
+        else:
+            st.warning(
+                "这台电脑/云端没有现成的 DWG 转换器，但 DWG 仍可翻译：\n\n"
+                "1. Windows 电脑：点开始后会自动联网下载官方便携转换组件（LibreDWG，约 32MB，仅首次，之后离线可用）；\n"
+                "2. 也可以安装免费的 ODA File Converter（opendesign.com → Downloads）或直接上传另存的 DXF；\n"
+                "3. 网页云端服务器（Linux）无法自动装转换器：请把 DWG 在 CAD 里另存为 DXF，或上传该图导出的 PDF。"
+            )
 
     job = st.session_state.get("job")
     job_running = bool(job and not job.get("done"))
