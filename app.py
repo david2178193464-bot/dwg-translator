@@ -375,7 +375,16 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             _dwg_tmp_dir = None
             if ext.lower() == ".dwg":
                 job["msg"] = f"正在把 {fname} 从 DWG 转成 DXF …"
-                src_path = convert_dwg_to_dxf(src_path)
+
+                def _conv_cb(msg, frac=None):
+                    if job.get("stop"):
+                        raise _StopTranslation()
+                    job["msg"] = msg
+                    if frac is not None:
+                        job["progress"] = min(
+                            1.0, base + span * 0.15 * max(0.0, min(1.0, float(frac))))
+
+                src_path = convert_dwg_to_dxf(src_path, progress=_conv_cb)
                 _dwg_tmp_dir = os.path.dirname(src_path)
                 ext = ".dxf"
 
@@ -528,17 +537,17 @@ with tab_run:
     else:
         st.info("请先上传图纸文件（.dxf / .pdf / .dwg），上传后点「开始翻译」")
 
-    # DWG 自动转换引擎体检：有人电脑/云端没有转换器时提前讲清楚，不要等点了开始才报错
+    # DWG 自动转换引擎体检：转换组件会在第一次翻译 DWG 时自动准备，这里提前告知
     if any(q["name"].lower().endswith(".dwg") for q in queue):
         _eng, _exe = dwg_converter_status()
         if _eng:
             st.caption(f"检测到 DWG 转换引擎：{_eng}（DWG 会先自动转 DXF 再翻译）")
         else:
-            st.warning(
-                "这台电脑/云端没有现成的 DWG 转换器，但 DWG 仍可翻译：\n\n"
-                "1. Windows 电脑：点开始后会自动联网下载官方便携转换组件（LibreDWG，约 32MB，仅首次，之后离线可用）；\n"
-                "2. 也可以安装免费的 ODA File Converter（opendesign.com → Downloads）或直接上传另存的 DXF；\n"
-                "3. 网页云端服务器（Linux）无法自动装转换器：请把 DWG 在 CAD 里另存为 DXF，或上传该图导出的 PDF。"
+            st.info(
+                "已检测到 DWG 文件：点「开始翻译」后会自动准备 DWG→DXF 转换组件（仅首次），"
+                "上方进度条会显示下载/准备进度；转换完成后自动接着翻译，不需要手动操作。\n\n"
+                "如果自动准备失败，可以：安装免费的 ODA File Converter"
+                "（opendesign.com → Downloads），或在 CAD 里另存为 DXF / 导出 PDF 再上传。"
             )
 
     job = st.session_state.get("job")
