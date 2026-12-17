@@ -400,5 +400,18 @@
  "BOH CORRIDOR": "BOH走廊",
  "SUPER": "总配电箱",
  "JUMPER": "跳线",
- "CLEANER'S": "保洁间"
+ "CLEANER'S": "保洁间",
+ "G-FORCE": "G力游乐设施",
+ "F&B KIOSK": "餐饮售卖亭",
+ "BASE BUILD INFORMATION PROVIDED": "基础土建相关资料已提供",
+ "INTERIOR DESIGN DRAWINGS": "室内设计图纸",
+ "SCOPE": "工作范围",
+ "SCOPE DEMARCATION LINE": "范围分界线",
+ "00 GROUND LEVEL": "00 地面标高",
+ "AIR COASTER SECTION 2": "空中过山车 剖面图2",
+ "G-FORCE STAIR": "G力楼梯",
+ "G-FORCE SECTION 1": "G力区 剖面图1",
+ "G-FORCE SECTION 2": "G力区 剖面图2",
+ "AIR COASTER STAIR": "空中过山车楼梯",
+ "AIR COASTER SECTION 1": "空中过山车剖面图1"
 }
