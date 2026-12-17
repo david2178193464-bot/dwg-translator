@@ -19,7 +19,7 @@ from .dxf_backend import process_dxf, repair_libredwg_dxf
 from .pdf_backend import process_pdf
 from .preview import (
     bar_chart, compare_bar_chart, render_dxf_png, render_dxf_compare,
-    render_pdf_png, render_pdf_compare,
+    render_pdf_png, render_pdf_compare, export_dxf_to_pdf,
 )
 
 __all__ = [
@@ -27,10 +27,11 @@ __all__ = [
     "protect_numbers", "restore_numbers", "should_translate", "resolve_font_path",
     "auto_add_glossary",
     "process_dxf", "process_pdf", "process_file", "convert_dwg_to_dxf", "repair_libredwg_dxf",
+    "convert_dxf_to_dwg", "find_dxf2dwg_cli",
     "find_oda_converter", "find_libredwg_cli", "find_accoreconsole",
     "ensure_libredwg_download", "dwg_converter_status",
     "render_dxf_png", "render_dxf_compare", "render_pdf_png",
-    "render_pdf_compare", "bar_chart", "compare_bar_chart",
+    "render_pdf_compare", "export_dxf_to_pdf", "bar_chart", "compare_bar_chart",
 ]
 
 
@@ -103,17 +104,17 @@ LIBREDWG_WIN_ZIP_URL = (
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _extract_bundled_libredwg(progress=None) -> str:
-    """解压仓库自带的 bin/dwg2dxf.xz（Linux 版）到缓存目录并赋可执行权限。失败返回空串。"""
+def _extract_bundled_tool(tool: str, progress=None) -> str:
+    """解压仓库自带的 bin/<tool>.xz（Linux 版）到缓存目录并赋可执行权限。失败返回空串。"""
     if os.name == "nt":
         return ""
-    xz_path = os.path.join(_REPO_ROOT, "bin", "dwg2dxf.xz")
+    xz_path = os.path.join(_REPO_ROOT, "bin", f"{tool}.xz")
     if not os.path.isfile(xz_path):
         return ""
     try:
         os.makedirs(LIBREDWG_CACHE_DIR, exist_ok=True)
-        dst = os.path.join(LIBREDWG_CACHE_DIR, "dwg2dxf")
-        ver = os.path.join(LIBREDWG_CACHE_DIR, "dwg2dxf.ver")
+        dst = os.path.join(LIBREDWG_CACHE_DIR, tool)
+        ver = dst + ".ver"
         want = str(os.path.getsize(xz_path))
         cur = ""
         try:
@@ -141,6 +142,10 @@ def _extract_bundled_libredwg(progress=None) -> str:
     except Exception:  # noqa: BLE001
         return ""
     return ""
+
+
+def _extract_bundled_libredwg(progress=None) -> str:
+    return _extract_bundled_tool("dwg2dxf", progress=progress)
 
 
 def find_libredwg_cli() -> str:
@@ -367,3 +372,99 @@ def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "", progress=None) -> str:
                  "请在 GitHub 仓库的 Actions 里重新运行 build-linux-dwg2dxf 生成 bin/dwg2dxf.xz，"
                  "或安装 ODA File Converter / LibreDWG；临时可在电脑上用 AutoCAD 另存为 DXF（或导出 PDF）后上传。")
     raise RuntimeError(f"DWG 无法转换：{detail}{guide}")
+
+
+# ----------------------------------------------------------------------
+# DXF → DWG：LibreDWG dxf2dwg（Windows 便携版自带；云端用 bin/dxf2dwg.xz）/ ODA File Converter
+# ----------------------------------------------------------------------
+def find_dxf2dwg_cli() -> str:
+    """查找 GNU LibreDWG 的 dxf2dwg 命令行工具（便携缓存、PATH、自带二进制、云端内置 xz）。"""
+    cands = [os.environ.get("DXF2DWG", "")]
+    for name in ("dxf2dwg", "dxf2dwg.exe"):
+        p = shutil.which(name)
+        if p:
+            cands.append(p)
+    cands += glob.glob(os.path.join(LIBREDWG_CACHE_DIR, "**", "dxf2dwg.exe"), recursive=True)
+    cands += glob.glob(os.path.join(LIBREDWG_CACHE_DIR, "**", "dxf2dwg"), recursive=True)
+    if os.name == "nt":
+        for root in (r"C:\Program Files\LibreDWG", r"C:\LibreDWG", r"C:\Program Files (x86)\LibreDWG"):
+            cands += glob.glob(os.path.join(root, "**", "dxf2dwg.exe"), recursive=True)
+    for name in ("dxf2dwg", "dxf2dwg.exe"):
+        cands += glob.glob(os.path.join(_REPO_ROOT, "bin", "**", name), recursive=True)
+    for p in cands:
+        if p and os.path.isfile(p):
+            return p
+    return _extract_bundled_tool("dxf2dwg")
+
+
+def _oda_dxf_to_dwg(exe: str, dxf_path: str) -> str:
+    in_dir = tempfile.mkdtemp(prefix="dxf_in_")
+    out_dir = tempfile.mkdtemp(prefix="dwg_out_")
+    shutil.copy(dxf_path, os.path.join(in_dir, "input.dxf"))
+    env = dict(os.environ)
+    if sys.platform.startswith("linux") and not env.get("DISPLAY"):
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    subprocess.run(
+        [exe, in_dir, out_dir, "ACAD2018", "DWG", "0", "1", "*.DXF"],
+        timeout=300, check=False, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    dwgs = sorted(glob.glob(os.path.join(out_dir, "*.dwg")) + glob.glob(os.path.join(out_dir, "*.DWG")))
+    return dwgs[0] if dwgs else ""
+
+
+def convert_dxf_to_dwg(dxf_path: str, out_dir: str = "", progress=None) -> str:
+    """把翻译后的 DXF 转成 DWG（LibreDWG dxf2dwg → ODA File Converter）。失败抛 RuntimeError。"""
+    def _report(msg, frac):
+        if progress:
+            try:
+                progress(msg, frac)
+            except TypeError:
+                progress(msg)
+
+    errors = []
+    oda = find_oda_converter()
+    if oda:
+        try:
+            dwg = _oda_dxf_to_dwg(oda, dxf_path)
+            if dwg:
+                if out_dir:
+                    dst = os.path.join(out_dir, os.path.basename(dwg))
+                    shutil.copy(dwg, dst)
+                    return dst
+                return dwg
+            errors.append("ODA File Converter 没有产出 DWG")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"ODA File Converter 失败：{e}")
+
+    exe = find_dxf2dwg_cli()
+    if not exe and os.name == "nt":
+        # Windows 首次：下载的 LibreDWG 便携包（32MB）里同时含 dwg2dxf.exe 和 dxf2dwg.exe
+        ensure_libredwg_download(progress=progress)
+        exe = find_dxf2dwg_cli()
+    if exe:
+        _report("正在转换成 DWG（LibreDWG dxf2dwg）…", 0.85)
+        try:
+            tmp_dir = tempfile.mkdtemp(prefix="dxf2dwg_")
+            out_dwg = os.path.join(tmp_dir, "output.dwg")
+            subprocess.run(
+                [exe, "--overwrite", "-y", "-o", out_dwg, dxf_path],
+                timeout=300, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if os.path.isfile(out_dwg) and os.path.getsize(out_dwg) > 0:
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+                    dst = os.path.join(out_dir, os.path.basename(out_dwg))
+                    shutil.copy(out_dwg, dst)
+                    return dst
+                return out_dwg
+            errors.append("LibreDWG dxf2dwg 没有产出 DWG")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"LibreDWG dxf2dwg 失败：{e}")
+
+    detail = ("；".join(errors) + "。") if errors else ""
+    raise RuntimeError(
+        f"DXF 转 DWG 失败：{detail}"
+        "云端需要仓库 bin/dxf2dwg.xz（GitHub Actions 构建）或 ODA File Converter；"
+        "本机可安装 ODA File Converter / LibreDWG 后重试，或先下载 DXF 在 CAD 里另存为 DWG。")
