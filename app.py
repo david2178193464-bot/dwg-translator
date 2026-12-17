@@ -18,8 +18,8 @@ import streamlit.components.v1 as components
 
 from dwg_translator import (
     DEFAULT_CONFIG, auto_add_glossary, compare_bar_chart, convert_dwg_to_dxf,
-    dwg_converter_status, process_file, render_dxf_compare, render_pdf_compare,
-    validate_config,
+    convert_dxf_to_dwg, dwg_converter_status, export_dxf_to_pdf, process_file,
+    render_dxf_compare, render_pdf_compare, validate_config,
 )
 from dwg_translator.preview import bar_chart
 
@@ -273,6 +273,14 @@ with st.sidebar:
     text_gap = st.slider("译文与原文间距", 0.5, 10.0, float(cfg_default["text_gap"]), 0.5)
     make_compare = st.checkbox("生成对比预览图", value=True,
                                help="关闭后不渲染对比图，多文件批量翻译更快、页面更流畅")
+    out_formats = st.multiselect(
+        "翻译后输出格式（可多选）", ["DXF", "DWG", "PDF"], default=["DXF"],
+        format_func=lambda x: {"DXF": "DXF（CAD 可编辑）", "DWG": "DWG（AutoCAD 原生格式）",
+                               "PDF": "PDF（看图 / 打印）"}[x],
+        help="上传 DXF / DWG 时按所选格式生成对应译文文件；上传 PDF 固定输出 PDF",
+    )
+    if not out_formats:
+        st.caption("未选择输出格式时默认输出 DXF")
 
     st.subheader("PDF 识别区域 / OCR")
     cover_ratio = st.slider(
@@ -390,6 +398,7 @@ run_config = {
     "exclude_right_ratio": exclude_right,
     "ai_review": ai_review,
     "ai_plan": ai_plan,
+    "output_formats": out_formats or ["DXF"],
     "price_input_per_m": cfg_default["price_input_per_m"],
     "price_output_per_m": cfg_default["price_output_per_m"],
     "skip_layers": {x.strip().upper() for x in skip_text.splitlines() if x.strip()},
@@ -423,6 +432,7 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             job["progress"] = base
             suffix = validate_config(cfg)["output_suffix"]
             stem, ext = os.path.splitext(fname)
+            orig_ext = ext.lower()
 
             _dwg_tmp_dir = None
             if ext.lower() == ".dwg":
@@ -506,8 +516,41 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
                 except Exception:
                     chart_png = None
 
+            # 输出格式：CAD 文件（DXF/DWG 输入）按所选生成 DXF / DWG / PDF；PDF 输入固定输出 PDF
+            outputs = []
+            format_errors = []
+            want = [str(x).upper() for x in (cfg.get("output_formats") or ["DXF"])]
+            if orig_ext == ".pdf":
+                outputs.append({"fmt": "PDF", "path": out_path})
+            else:
+                if "DXF" in want:
+                    outputs.append({"fmt": "DXF", "path": out_path})
+                if "DWG" in want:
+                    job["msg"] = f"{fname} 翻译完成，正在转换成 DWG …"
+                    try:
+                        dwg_tmp_dir = os.path.join(RUN_DIR, "_dwg_tmp")
+                        os.makedirs(dwg_tmp_dir, exist_ok=True)
+                        tmp_dwg = convert_dxf_to_dwg(out_path, out_dir=dwg_tmp_dir)
+                        dwg_out = os.path.join(RUN_DIR, f"{stem}{suffix}.dwg")
+                        shutil.move(tmp_dwg, dwg_out)
+                        outputs.append({"fmt": "DWG", "path": dwg_out})
+                    except Exception as e:  # noqa: BLE001
+                        format_errors.append(f"{fname} 转 DWG 失败：{e}")
+                if "PDF" in want:
+                    job["msg"] = f"{fname} 翻译完成，正在导出 PDF（大图约需 30~60 秒）…"
+                    try:
+                        pdf_out = os.path.join(RUN_DIR, f"{stem}{suffix}.pdf")
+                        export_dxf_to_pdf(out_path, pdf_out)
+                        outputs.append({"fmt": "PDF", "path": pdf_out})
+                    except Exception as e:  # noqa: BLE001
+                        format_errors.append(f"{fname} 导出 PDF 失败：{e}")
+                if not outputs:
+                    outputs.append({"fmt": "DXF", "path": out_path})
+                    format_errors.append(f"{fname} 所选格式都转换失败，已保留 DXF 译文")
+
             job["results"].append({
-                "name": fname, "out_path": out_path, "qa": qa, "logs": logs,
+                "name": fname, "out_path": out_path, "outputs": outputs,
+                "format_errors": format_errors, "qa": qa, "logs": logs,
                 "elapsed": elapsed, "compare_png": compare_png, "chart_png": chart_png,
                 "new_terms": new_terms,
             })
@@ -531,8 +574,12 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
         job["done_n"] = i + 1
 
     # 任务结束：打包 ZIP（文件数 ≥ ZIP_MIN_FILES）
-    res_paths = [r["out_path"] for r in job["results"]
-                 if r.get("out_path") and os.path.isfile(r["out_path"])]
+    res_paths = []
+    for _r in job["results"]:
+        for _o in (_r.get("outputs") or []):
+            _p = _o.get("path", "")
+            if _p and os.path.isfile(_p):
+                res_paths.append(_p)
     if len(res_paths) >= ZIP_MIN_FILES and not job.get("stop"):
         try:
             stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -716,19 +763,29 @@ with tab_run:
             with st.expander("处理日志"):
                 st.code("\n".join(res["logs"]))
 
-            # 下载区：所有文件各自一个下载按钮，不再只给最后一个
+            # 下载区：每个文件的每种输出格式各一个下载按钮（DXF / DWG / PDF 按所选生成）
             st.markdown("**下载译文**")
             for i, r in enumerate(results):
-                p = r.get("out_path", "")
-                if not p or not os.path.isfile(p):
-                    continue
-                with open(p, "rb") as f:
-                    st.download_button(
-                        f"⬇️ 下载：{r['name']}（翻译版）", f.read(),
-                        file_name=os.path.basename(p),
-                        mime="application/octet-stream",
-                        key=f"dl_{i}_{len(results)}",
-                    )
+                outs = r.get("outputs") or []
+                if not outs and r.get("out_path"):
+                    outs = [{"fmt": os.path.splitext(r["out_path"])[1].lstrip(".").upper(),
+                             "path": r["out_path"]}]
+                for j, o in enumerate(outs):
+                    p = o.get("path", "")
+                    if not p or not os.path.isfile(p):
+                        continue
+                    fmt = str(o.get("fmt") or "").upper()
+                    mime = {"PDF": "application/pdf", "DWG": "application/acad",
+                            "DXF": "application/dxf"}.get(fmt, "application/octet-stream")
+                    with open(p, "rb") as f:
+                        st.download_button(
+                            f"⬇️ 下载：{r['name']}（{fmt} 翻译版）", f.read(),
+                            file_name=os.path.basename(p),
+                            mime=mime,
+                            key=f"dl_{i}_{j}_{len(results)}",
+                        )
+                for _fe in (r.get("format_errors") or []):
+                    st.warning(_fe)
 
 # ======================================================================
 # Tab 2：实证对比（预生成结果）
