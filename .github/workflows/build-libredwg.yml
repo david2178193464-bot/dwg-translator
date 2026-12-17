@@ -1,0 +1,39 @@
+name: build-linux-dwg2dxf
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-libredwg.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build LibreDWG dwg2dxf
+        run: |
+          set -e
+          curl -sL -o /tmp/src.tar.xz https://github.com/LibreDWG/libredwg/releases/download/0.13.3/libredwg-0.13.3.tar.xz
+          tar xf /tmp/src.tar.xz -C /tmp
+          cd /tmp/libredwg-0.13.3
+          ./configure --disable-bindings --enable-release --disable-shared
+          make -j4
+          strip -s programs/dwg2dxf
+          mkdir -p "$GITHUB_WORKSPACE/bin"
+          xz -9 -c programs/dwg2dxf > "$GITHUB_WORKSPACE/bin/dwg2dxf.xz"
+          ls -la "$GITHUB_WORKSPACE/bin"
+
+      - name: Commit binary into repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bin/dwg2dxf.xz
+          if git diff --cached --quiet; then echo "no change"; exit 0; fi
+          git commit -m "Add prebuilt Linux dwg2dxf binary"
+          git push
