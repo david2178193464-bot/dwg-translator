@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -16,6 +18,59 @@ from .core import (
 )
 
 TRANSLATION_LAYER = "CN_TRANSLATION"
+
+
+def repair_libredwg_dxf(path: str) -> bool:
+    """修复旧版 LibreDWG（0.13.x）写 DXF 的缺陷：字符串超过 255 字节会被硬拆成多行，
+    后面「组码 / 值」全部错位，ezdxf 报 Invalid group code。把续行拼回原值，原地修复。
+    返回是否改动了文件。"""
+    code_re = re.compile(rb"^\s*-?\d+\s*$")
+    tmp = path + ".fix"
+    changed = False
+    try:
+        with open(path, "rb") as fi, open(tmp, "wb") as fo:
+            while True:
+                c = fi.readline()
+                if not c:
+                    break
+                cs = c.rstrip(b"\r\n")
+                if not cs.strip():
+                    continue
+                if not code_re.match(cs):
+                    # 找不到所属组码的孤立续行：原样写出，避免丢内容
+                    fo.write(cs + b"\r\n")
+                    continue
+                v = fi.readline()
+                if not v:
+                    fo.write(cs + b"\r\n")
+                    break
+                vs = v.rstrip(b"\r\n")
+                while True:
+                    pos = fi.tell()
+                    cand = fi.readline()
+                    if not cand:
+                        break
+                    ns = cand.rstrip(b"\r\n")
+                    if code_re.match(ns):
+                        fi.seek(pos)
+                        break
+                    changed = True
+                    vs += ns
+                fo.write(cs + b"\r\n" + vs + b"\r\n")
+        if changed:
+            os.replace(tmp, path)
+        else:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return changed
+    except Exception:  # noqa: BLE001
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def _mtext_plain(entity) -> str:
@@ -167,7 +222,7 @@ def _translate_unique(items: List[dict], cfg: Dict, memory: TranslationMemory,
 
     def _on_done(done_n, total_n, _size):
         frac = 0.05 + 0.8 * done_n / max(1, total_n)
-        msg = (f"  翻译进度 {done_n}/{total_n} 批完成"
+        msg = (f"   翻译进度 {done_n}/{total_n} 批完成"
                f"（已用时 {time.time() - t0:.0f} 秒）")
         logs.append(msg)
         if progress_cb:
@@ -202,9 +257,20 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     try:
         doc = ezdxf.readfile(input_path, errors="ignore")
     except Exception as e:  # noqa: BLE001
-        log(f"读取失败：{e}")
-        qa.add_problem(f"读取失败：{e}")
-        return qa, logs
+        # 旧版 LibreDWG 转出来的 DXF 可能字符串被硬换行截断：修复副本后重试
+        try:
+            rep = input_path + ".repaired.dxf"
+            shutil.copyfile(input_path, rep)
+            if repair_libredwg_dxf(rep):
+                log("检测到 DXF 字符串被硬换行截断，已自动修复后续行结构")
+                doc = ezdxf.readfile(rep, errors="ignore")
+                log(f"修复后读取成功：{e}")
+            else:
+                raise e
+        except Exception as e2:  # noqa: BLE001
+            log(f"读取失败：{e2}")
+            qa.add_problem(f"读取失败：{e2}")
+            return qa, logs
 
     all_items = collect_entities(doc, cfg["skip_layers"], cfg["include_block_text"])
     items = []

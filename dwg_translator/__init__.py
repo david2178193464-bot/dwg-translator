@@ -15,7 +15,7 @@ from .core import (
     protect_numbers, restore_numbers, should_translate, resolve_font_path,
     auto_add_glossary, reset_usage, get_usage,
 )
-from .dxf_backend import process_dxf
+from .dxf_backend import process_dxf, repair_libredwg_dxf
 from .pdf_backend import process_pdf
 from .preview import (
     bar_chart, compare_bar_chart, render_dxf_png, render_dxf_compare,
@@ -26,7 +26,7 @@ __all__ = [
     "DEFAULT_CONFIG", "QAReport", "TranslationMemory", "validate_config",
     "protect_numbers", "restore_numbers", "should_translate", "resolve_font_path",
     "auto_add_glossary",
-    "process_dxf", "process_pdf", "process_file", "convert_dwg_to_dxf",
+    "process_dxf", "process_pdf", "process_file", "convert_dwg_to_dxf", "repair_libredwg_dxf",
     "find_oda_converter", "find_libredwg_cli", "find_accoreconsole",
     "ensure_libredwg_download", "dwg_converter_status",
     "render_dxf_png", "render_dxf_compare", "render_pdf_png",
@@ -113,7 +113,16 @@ def _extract_bundled_libredwg(progress=None) -> str:
     try:
         os.makedirs(LIBREDWG_CACHE_DIR, exist_ok=True)
         dst = os.path.join(LIBREDWG_CACHE_DIR, "dwg2dxf")
-        if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
+        ver = os.path.join(LIBREDWG_CACHE_DIR, "dwg2dxf.ver")
+        want = str(os.path.getsize(xz_path))
+        cur = ""
+        try:
+            with open(ver, encoding="utf-8") as f:
+                cur = f.read().strip()
+        except OSError:
+            cur = ""
+        # 仓库里更新过转换器（xz 大小变了）就重新解压，避免一直用旧缓存
+        if not (os.path.isfile(dst) and os.path.getsize(dst) > 0 and cur == want):
             if progress:
                 progress("正在解压内置的 DWG 转换组件（仅首次，约 2 秒）…", 0.5)
             import lzma
@@ -122,6 +131,11 @@ def _extract_bundled_libredwg(progress=None) -> str:
                 shutil.copyfileobj(fi, fo, length=1024 * 1024)
             os.replace(tmp, dst)
             os.chmod(dst, 0o755)
+            try:
+                with open(ver, "w", encoding="utf-8") as f:
+                    f.write(want)
+            except OSError:
+                pass
         if os.path.isfile(dst) and os.path.getsize(dst) > 0:
             return dst
     except Exception:  # noqa: BLE001
@@ -244,6 +258,11 @@ def _libredwg_convert(exe: str, dwg_path: str) -> str:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     if os.path.isfile(out_dxf) and os.path.getsize(out_dxf) > 0:
+        # 旧版 LibreDWG 会把超长字符串硬拆成多行，先把续行拼回去，避免后续读取失败
+        try:
+            repair_libredwg_dxf(out_dxf)
+        except Exception:  # noqa: BLE001
+            pass
         return out_dxf
     return ""
 
