@@ -8,6 +8,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 
 import streamlit as st
@@ -22,6 +23,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(ROOT, "output")
 EVIDENCE_DIR = os.path.join(OUTPUT_DIR, "evidence")
 DEFAULT_FOLDER = r"D:\沙特项目\奇迪亚\cad"
+SHARED_GLOSS_PATH = os.path.join(ROOT, "glossary_shared.json")
+GH_GLOSS_REPO_DEFAULT = "david2178193464-bot/dwg-translator"
 
 st.set_page_config(page_title="工程图纸翻译工具", layout="wide")
 
@@ -65,10 +68,12 @@ st.caption("本地运行 · 原文不改 · 译文叠加独立图层 · 自动 Q
 
 cfg_default = validate_config(DEFAULT_CONFIG)
 
-# 云端（Streamlit Community Cloud）没有本地 D 盘：输出写临时目录；本机仍写 output/
+# 云端（Streamlit Community Cloud）没有本地 D 盘：输出写固定临时目录；本机仍写 output/
 IS_LOCAL_PC = os.name == "nt" and os.path.isdir(DEFAULT_FOLDER)
-RUN_DIR = OUTPUT_DIR if IS_LOCAL_PC else tempfile.mkdtemp(prefix="dwg_translate_")
+RUN_DIR = OUTPUT_DIR if IS_LOCAL_PC else os.path.join(tempfile.gettempdir(), "dwg_translator_run")
 os.makedirs(RUN_DIR, exist_ok=True)
+UPLOAD_DIR = os.path.join(RUN_DIR, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 def _secret(key: str) -> str:
@@ -79,6 +84,56 @@ def _secret(key: str) -> str:
         return ""
 
 
+def _load_json_dict(path: str) -> dict:
+    try:
+        if path and os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_shared_glossary_locally(data: dict) -> None:
+    try:
+        with open(SHARED_GLOSS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _push_shared_glossary_to_github(data: dict, token: str, repo: str) -> bool:
+    """把共享术语表写回 GitHub 仓库 glossary_shared.json，让所有用户下次打开都能用到。
+    需要在 Streamlit Secrets 配置 GITHUB_TOKEN（有该仓库 contents 写权限的 PAT）。"""
+    if not token:
+        return False
+    try:
+        import base64
+        import requests
+        repo = (repo or GH_GLOSS_REPO_DEFAULT).strip().strip("/")
+        url = f"https://api.github.com/repos/{repo}/contents/glossary_shared.json"
+        headers = {"Authorization": f"Bearer {token}",
+                   "Accept": "application/vnd.github+json"}
+        sha = None
+        r = requests.get(url, headers=headers, timeout=15, params={"ref": "main"})
+        if r.status_code == 200:
+            sha = r.json().get("sha")
+        body = {
+            "message": "Update shared glossary",
+            "content": base64.b64encode(
+                json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii"),
+            "branch": "main",
+        }
+        if sha:
+            body["sha"] = sha
+        r2 = requests.put(url, headers=headers, json=body, timeout=20)
+        return r2.status_code in (200, 201)
+    except Exception:
+        return False
+
+
 with st.sidebar:
     st.subheader("API 配置")
     api_key = st.text_input("火山方舟 API Key（每人填自己的）", type="password",
@@ -87,12 +142,20 @@ with st.sidebar:
     endpoint = st.text_input("接入点 ID", value=_secret("VOLC_ENDPOINT_ID") or cfg_default["volc_endpoint_id"],
                              placeholder="ep-2026xxxxxxxx-xxxxx",
                              help="在火山方舟控制台「在线推理-接入点」里复制")
-    profession = st.text_input("图纸专业", value=cfg_default["profession"])
     if not api_key or not endpoint:
         st.warning("请先填写 API Key 和接入点 ID，否则无法翻译")
     if endpoint.strip().endswith("cmn5d"):
         st.warning("这个接入点返回慢、还爱带多余格式，容易一直重试卡住。"
                    "建议换成 ep-m-20260807105048-mbckx")
+
+    st.subheader("图纸专业（必填）")
+    profession = st.text_input(
+        "这份图纸属于什么专业？", value="",
+        placeholder="例如：给排水专业 / 电气专业 / 暖通空调专业 / 结构专业",
+        help="填写图纸所属专业后，AI 会按该专业的规范术语翻译，译文更准确",
+    )
+    if not profession.strip():
+        st.warning("请先填写图纸专业（如给排水专业、电气专业等），AI 会按该专业术语精准翻译")
 
     st.subheader("翻译设置")
     mode = st.selectbox(
@@ -106,17 +169,12 @@ with st.sidebar:
                             help="多批同时发 API，速度约成倍加快；报错多就调小")
     height_ratio = st.slider("译文字号比例", 0.5, 1.2, cfg_default["font_height_ratio"], 0.05)
     text_gap = st.slider("译文与原文间距", 0.5, 10.0, float(cfg_default["text_gap"]), 0.5)
-    include_blocks = st.checkbox("提取块内文字 / 属性文字", value=True)
-    st.markdown("**费用估算单价（元 / 百万 tokens）**")
-    _pc1, _pc2 = st.columns(2)
-    price_in = _pc1.number_input("输入单价", 0.0, 1000.0, 3.2, 0.1, key="price_in")
-    price_out = _pc2.number_input("输出单价", 0.0, 1000.0, 16.0, 0.5, key="price_out")
-    st.caption("默认按 Doubao-Seed-2.0-pro 输入 3.2 / 输出 16 计，可对照你接入点的实际价格修改")
 
     st.subheader("PDF 识别区域 / OCR")
-    exclude_right = st.slider(
-        "右侧忽略区域比例", 0.0, 0.6, float(cfg_default["exclude_right_ratio"]), 0.05,
-        help="页面最右边这么多比例不识别（比如想跳过图签/标题栏可以调大）；0 = 整页都翻")
+    cover_ratio = st.slider(
+        "识别宽度范围（1 = 整页，0.95 = 左侧 95%，依次往下）", 0.40, 1.0, 1.0, 0.05,
+        help="1 = 整页都翻译；0.95 = 只处理页面左侧 95% 宽度（右边 5% 不识别）")
+    exclude_right = round(1.0 - cover_ratio, 2)
     ocr_mode = st.selectbox(
         "PDF 文字识别方式", ["auto", "force", "off"],
         format_func=lambda x: {
@@ -137,15 +195,10 @@ with st.sidebar:
     skip_text = st.text_area("每行一个图层名", height=110,
                              value="\n".join(sorted(cfg_default["skip_layers"])))
 
-    # 自动术语表（之前翻过的新术语自动累积在这里）
+    # 共享术语表（仓库里的 glossary_shared.json，所有人共用） + 本次新增的自动术语
+    shared_gloss = _load_json_dict(SHARED_GLOSS_PATH)
     GLOSS_AUTO_PATH = os.path.join(ROOT if IS_LOCAL_PC else RUN_DIR, "glossary_auto.json")
-    auto_gloss = {}
-    if os.path.isfile(GLOSS_AUTO_PATH):
-        try:
-            with open(GLOSS_AUTO_PATH, encoding="utf-8") as f:
-                auto_gloss = json.load(f)
-        except Exception:
-            auto_gloss = {}
+    auto_gloss = _load_json_dict(GLOSS_AUTO_PATH)
 
     st.subheader("术语表（可选）")
     glossary_text = st.text_area(
@@ -154,7 +207,7 @@ with st.sidebar:
               "ADJUST RING=调整环\nEXPANSION JOINT=膨胀节\nFLANGE=法兰",
     )
 
-    # 术语词典可视化：搜索 + 翻页浏览（手动术语 + 自动累积术语）
+    # 术语词典可视化：搜索 + 翻页浏览（手动术语 + 共享术语 + 自动累积术语）
     try:
         _manual = {}
         for _ln in glossary_text.splitlines():
@@ -162,7 +215,8 @@ with st.sidebar:
                 _k, _v = _ln.split("=", 1)
                 if _k.strip():
                     _manual[_k.strip()] = _v.strip()
-        _all_gl = dict(auto_gloss or {})
+        _all_gl = dict(shared_gloss or {})
+        _all_gl.update(auto_gloss or {})
         _all_gl.update(_manual)
         with st.expander(f"📖 术语词典：共 {len(_all_gl)} 条（搜索 / 翻页）"):
             _q = st.text_input("搜索英文或中文", key="gloss_search",
@@ -200,35 +254,154 @@ for line in glossary_text.splitlines():
         k, v = line.split("=", 1)
         if k.strip():
             glossary[k.strip()] = v.strip()
-# 手动术语优先，自动术语表补缺
+# 手动术语优先；共享术语、自动术语补缺
 for k, v in (auto_gloss or {}).items():
     glossary.setdefault(k, v)
+for k, v in (shared_gloss or {}).items():
+    glossary.setdefault(k, v)
 
+# 费用单价固定在代码里，不在界面上暴露
 run_config = {
     "volc_api_key": api_key,
     "volc_endpoint_id": endpoint,
-    "profession": profession,
+    "profession": profession.strip() or "建筑工程",
     "translate_mode": mode,
     "max_texts_per_request": batch_size,
     "concurrency": concurrency,
     "font_height_ratio": height_ratio,
     "text_gap": text_gap,
-    "include_block_text": include_blocks,
+    "include_block_text": True,
     "use_ocr_fallback": use_ocr,
     "ocr_mode": ocr_mode,
     "exclude_right_ratio": exclude_right,
     "ai_review": ai_review,
     "ai_plan": ai_plan,
-    "price_input_per_m": price_in,
-    "price_output_per_m": price_out,
+    "price_input_per_m": cfg_default["price_input_per_m"],
+    "price_output_per_m": cfg_default["price_output_per_m"],
     "skip_layers": {x.strip().upper() for x in skip_text.splitlines() if x.strip()},
     "glossary": glossary,
-    # 本机：复用项目根目录的翻译缓存（之前翻过的直接命中，秒出）；云端：写临时目录
+    # 本机：复用项目根目录的翻译缓存；云端：写固定临时目录（多次 rerun 不丢）
     "cache_path": (os.path.join(ROOT, "translate_cache.json") if IS_LOCAL_PC
                    else os.path.join(RUN_DIR, "translate_cache.json")),
 }
 
 tab_run, tab_evidence = st.tabs(["📐 图纸翻译", "📊 实证对比"])
+
+
+class _StopTranslation(Exception):
+    """用户点击「停止翻译」时抛出，用于中断当前任务。"""
+
+
+def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
+    """后台线程里跑翻译任务：rerun / 误触左侧选项不会打断它，只有「停止翻译」才会停。"""
+    new_terms_all = {}
+    shared = dict(job.get("shared_gloss") or {})
+    for i, item in enumerate(job["queue"]):
+        fname = item["name"]
+        src_path = item["path"]
+        base = i / max(1, len(job["queue"]))
+        span = 1.0 / max(1, len(job["queue"]))
+        try:
+            if job.get("stop"):
+                raise _StopTranslation()
+            job["msg"] = f"正在处理 {fname} …（{i + 1}/{len(job['queue'])}）"
+            job["progress"] = base
+            suffix = validate_config(cfg)["output_suffix"]
+            stem, ext = os.path.splitext(fname)
+
+            if ext.lower() == ".dwg":
+                job["msg"] = f"正在把 {fname} 从 DWG 转成 DXF …"
+                src_path = convert_dwg_to_dxf(src_path)
+                ext = ".dxf"
+
+            os.makedirs(RUN_DIR, exist_ok=True)
+            out_path = os.path.join(RUN_DIR, f"{stem}{suffix}{ext}")
+
+            cache_file = cfg["cache_path"]
+            old_cache = {}
+            if os.path.isfile(cache_file):
+                try:
+                    with open(cache_file, encoding="utf-8") as f:
+                        old_cache = json.load(f)
+                except Exception:
+                    old_cache = {}
+
+            def _cb(msg, frac=None):
+                if job.get("stop"):
+                    raise _StopTranslation()
+                job["msg"] = msg
+                if frac is not None:
+                    job["progress"] = min(1.0, base + span * max(0.0, min(1.0, frac)))
+
+            t0 = time.time()
+            qa, logs = process_file(src_path, out_path, cfg, progress_cb=_cb)
+            if job.get("stop"):
+                raise _StopTranslation()
+            elapsed = round(time.time() - t0, 1)
+            job["progress"] = min(1.0, base + span)
+
+            # 自动把这次新翻出的短术语并入共享术语表（所有用户共用）
+            new_terms = {}
+            try:
+                with open(cache_file, encoding="utf-8") as f:
+                    new_cache = json.load(f)
+                diff = {k: v for k, v in new_cache.items()
+                        if v and old_cache.get(k) != v}
+                merged_cache = dict(old_cache)
+                merged_cache.update(diff)
+                new_terms = auto_add_glossary(diff, GLOSS_AUTO_PATH)
+                for k, v in new_terms.items():
+                    if k not in shared:
+                        shared[k] = v
+                if new_terms:
+                    new_terms_all.update(new_terms)
+            except Exception:
+                pass
+
+            job["msg"] = f"{fname} 翻译完成，正在生成对比图…"
+            png_dir = os.path.join(RUN_DIR, f"{stem}_对比图")
+            os.makedirs(png_dir, exist_ok=True)
+            compare_png = None
+            try:
+                if ext.lower() == ".dxf":
+                    compare_png = os.path.join(png_dir, "原图vs译文.png")
+                    render_dxf_compare(src_path, out_path, compare_png, width_px=1600)
+                elif ext.lower() == ".pdf":
+                    compare_png = os.path.join(png_dir, "原图vs译文.png")
+                    render_pdf_compare(src_path, out_path, compare_png)
+            except Exception:
+                pass
+
+            chart_png = os.path.join(png_dir, "数据对比.png")
+            labels = ["待翻译", "去重唯一", "已翻译", "已落图", "无空位", "问题数"]
+            values = [qa.total, qa.unique, qa.translated, qa.placed, qa.no_slot, len(qa.problems)]
+            try:
+                bar_chart(labels, values, chart_png, title=f"{fname} 翻译结果统计")
+            except Exception:
+                chart_png = None
+
+            job["results"].append({
+                "name": fname, "out_path": out_path, "qa": qa, "logs": logs,
+                "elapsed": elapsed, "compare_png": compare_png, "chart_png": chart_png,
+                "new_terms": new_terms,
+            })
+            job["shared_gloss"] = shared
+            job["new_terms_total"] = new_terms_all
+        except _StopTranslation:
+            job["stopped"] = True
+            break
+        except Exception as e:  # noqa: BLE001
+            job["error"] += f"{fname} 处理失败：{e}\n"
+        job["done_n"] = i + 1
+
+    # 任务结束：把共享术语写回本地 / GitHub 仓库（配置了 GITHUB_TOKEN 才推送）
+    if new_terms_all and not job.get("stop"):
+        _save_shared_glossary_locally(shared)
+        job["shared_gloss"] = shared
+        if _push_shared_glossary_to_github(shared, gh_token, gh_repo):
+            job["gh_synced"] = True
+    job["done"] = True
+
 
 # ======================================================================
 # Tab 1：图纸翻译
@@ -238,10 +411,15 @@ with tab_run:
     uploaded = st.file_uploader("上传图纸文件（PDF / DXF / DWG，可一次选多个）",
                                  type=["pdf", "dxf", "dwg"], accept_multiple_files=True)
 
-    files_to_run = []
+    queue = []
     folder_path = ""
     if uploaded:
-        files_to_run = [("upload", u) for u in uploaded]
+        for u in uploaded:
+            safe_name = os.path.basename(u.name)
+            p = os.path.join(UPLOAD_DIR, f"{int(time.time())}_{safe_name}")
+            with open(p, "wb") as f:
+                f.write(u.getvalue())
+            queue.append({"name": safe_name, "path": p})
     elif IS_LOCAL_PC:
         folder_path = st.text_input("或者读取本机文件夹", DEFAULT_FOLDER)
         if os.path.isdir(folder_path):
@@ -253,7 +431,7 @@ with tab_run:
             )
             if names:
                 chosen = st.multiselect("选择要翻译的文件", names, default=names[:1])
-                files_to_run = [("folder", n) for n in chosen]
+                queue = [{"name": n, "path": os.path.join(folder_path, n)} for n in chosen]
             else:
                 st.warning("文件夹里没有待处理的 PDF / DXF / DWG 文件")
         else:
@@ -261,175 +439,108 @@ with tab_run:
     else:
         st.info("请先上传图纸文件（.dxf / .pdf / .dwg），上传后点「开始翻译」")
 
-    status = st.empty()
-    progress = st.progress(0)
+    job = st.session_state.get("job")
+    job_running = bool(job and not job.get("done"))
 
-    if st.button("开始翻译", type="primary", disabled=not files_to_run):
-        st.session_state.pop("result", None)
-        total = len(files_to_run)
-        for i, (source, obj) in enumerate(files_to_run):
-            if source == "upload":
-                fname = obj.name
-                src_path = os.path.join(tempfile.mkdtemp(), fname)
-                with open(src_path, "wb") as f:
-                    f.write(obj.getvalue())
-            else:
-                fname = obj
-                src_path = os.path.join(folder_path, fname)
+    if job_running:
+        if st.button("🛑 停止翻译", type="secondary"):
+            job["stop"] = True
+        st.info(f"翻译进行中：{job.get('msg', '')}")
+        st.progress(min(1.0, max(0.0, float(job.get("progress", 0.0)))))
+        with st.expander("实时日志", expanded=True):
+            st.code(job.get("msg", ""))
+        time.sleep(0.4)
+        st.rerun()
 
-            suffix = validate_config(run_config)["output_suffix"]
-            stem, ext = os.path.splitext(fname)
-
-            # DWG：先转 DXF 再翻译
-            if ext.lower() == ".dwg":
-                status.info(f"正在把 {fname} 从 DWG 转成 DXF …")
-                try:
-                    src_path = convert_dwg_to_dxf(src_path)
-                    ext = ".dxf"
-                except Exception as e:  # noqa: BLE001
-                    st.error(f"{fname} 转换失败：{e}")
-                    continue
-
-            os.makedirs(RUN_DIR, exist_ok=True)
-            out_path = os.path.join(RUN_DIR, f"{stem}{suffix}{ext}")
-
-            base = i / total
-            span = 1.0 / total
-            status.info(f"正在处理 {fname} …（{i + 1}/{total}）")
-            progress.progress(base)
-
-            logs_holder = st.empty()
-
-            def _cb(msg, frac=None):
-                logs_holder.code(msg)
-                if frac is not None:
-                    pct = int(max(0, min(100, frac * 100)))
-                    progress.progress(min(1.0, base + span * max(0.0, min(1.0, frac))))
-                    status.info(f"正在处理 {fname} …（{i + 1}/{total}）进度 {pct}%\n\n{msg.strip()}")
-                else:
-                    status.info(f"正在处理 {fname} …（{i + 1}/{total}）\n\n{msg.strip()}")
-
-            t0 = time.time()
-            cache_file = run_config["cache_path"]
-            old_cache = {}
-            if os.path.isfile(cache_file):
-                try:
-                    with open(cache_file, encoding="utf-8") as f:
-                        old_cache = json.load(f)
-                except Exception:
-                    old_cache = {}
-            try:
-                qa, logs = process_file(src_path, out_path, run_config, progress_cb=_cb)
-            except Exception as e:  # noqa: BLE001
-                st.error(f"{fname} 处理失败：{e}")
-                continue
-
-            elapsed = round(time.time() - t0, 1)
-            progress.progress(min(1.0, base + span * 1.0))
-
-            # 自动把这次新翻出的短术语并入自动术语表（下次翻译自带）
-            new_terms = {}
-            try:
-                with open(cache_file, encoding="utf-8") as f:
-                    new_cache = json.load(f)
-                diff = {k: v for k, v in new_cache.items()
-                        if v and old_cache.get(k) != v}
-                new_terms = auto_add_glossary(diff, GLOSS_AUTO_PATH)
-                if new_terms:
-                    st.info(f"自动新增术语 {len(new_terms)} 条（已存入术语表，下次翻译自动带上）："
-                            + "、".join(f"{k}={v}" for k, v in list(new_terms.items())[:8]))
-            except Exception:
-                pass
-
-            status.info(f"{fname} 翻译完成，正在生成对比图…")
-
-            # 渲染对比图
-            png_dir = os.path.join(RUN_DIR, f"{stem}_对比图")
-            os.makedirs(png_dir, exist_ok=True)
-            compare_png = None
-            try:
-                if ext.lower() == ".dxf":
-                    compare_png = os.path.join(png_dir, "原图vs译文.png")
-                    render_dxf_compare(src_path, out_path, compare_png, width_px=1600)
-                elif ext.lower() == ".pdf":
-                    compare_png = os.path.join(png_dir, "原图vs译文.png")
-                    render_pdf_compare(src_path, out_path, compare_png)
-            except Exception as e:  # noqa: BLE001
-                st.warning(f"对比图渲染失败：{e}")
-
-            chart_png = os.path.join(png_dir, "数据对比.png")
-            labels = ["待翻译", "去重唯一", "已翻译", "已落图", "无空位", "问题数"]
-            values = [qa.total, qa.unique, qa.translated, qa.placed, qa.no_slot, len(qa.problems)]
-            try:
-                bar_chart(labels, values, chart_png, title=f"{fname} 翻译结果统计")
-            except Exception:
-                chart_png = None
-
-            st.session_state["result"] = {
-                "name": fname, "out_path": out_path, "qa": qa, "logs": logs,
-                "elapsed": elapsed, "compare_png": compare_png, "chart_png": chart_png,
-                "new_terms": new_terms,
+    _missing_prof = not profession.strip()
+    if st.button("开始翻译", type="primary",
+                 disabled=(not queue) or _missing_prof or job_running):
+        if _missing_prof:
+            st.warning("请先在左侧填写图纸专业（如给排水专业、电气专业等）")
+        else:
+            new_job = {
+                "queue": queue, "msg": "", "progress": 0.0, "done": False, "stop": False,
+                "stopped": False, "error": "", "results": [], "done_n": 0,
+                "shared_gloss": dict(shared_gloss or {}),
+                "new_terms_total": {}, "gh_synced": False,
             }
-
-        status.success("全部完成")
+            st.session_state["job"] = new_job
+            gh_token = _secret("GITHUB_TOKEN")
+            gh_repo = _secret("GITHUB_REPO") or GH_GLOSS_REPO_DEFAULT
+            t = threading.Thread(target=_worker, args=(new_job, dict(run_config), gh_token, gh_repo),
+                                 daemon=True)
+            t.start()
+            time.sleep(0.2)
+            st.rerun()
 
     # ---------- 结果展示 ----------
-    res = st.session_state.get("result")
-    if res:
-        qa = res["qa"]
-        st.subheader(f"结果：{res['name']}（耗时 {res['elapsed']} 秒）")
-        c1, c2, c3, c4, c5, c6 = st.columns(6)
-        c1.metric("待翻译", qa.total)
-        c2.metric("去重唯一文本", qa.unique)
-        c3.metric("已翻译", qa.translated)
-        c4.metric("已落图", qa.placed)
-        c5.metric("无空位", qa.no_slot)
-        c6.metric("问题条数", len(qa.problems))
+    job = st.session_state.get("job")
+    if job:
+        if job.get("error"):
+            st.error(job["error"])
+        if job.get("stopped"):
+            st.warning("已停止翻译（已完成的文件结果仍可下载）")
+        if job.get("done") and job.get("results"):
+            res = job["results"][-1]
+            qa = res["qa"]
+            st.subheader(f"结果：{res['name']}（耗时 {res['elapsed']} 秒）")
+            c1, c2, c3, c4, c5, c6 = st.columns(6)
+            c1.metric("待翻译", qa.total)
+            c2.metric("去重唯一文本", qa.unique)
+            c3.metric("已翻译", qa.translated)
+            c4.metric("已落图", qa.placed)
+            c5.metric("无空位", qa.no_slot)
+            c6.metric("问题条数", len(qa.problems))
 
-        _usg = qa.extra.get("usage") or {}
-        if _usg:
-            st.info(
-                f"本次消耗 tokens：输入 {_usg.get('prompt_tokens', 0):,} / "
-                f"输出 {_usg.get('completion_tokens', 0):,} / "
-                f"合计 {_usg.get('total_tokens', 0):,}（API 调用 {_usg.get('api_calls', 0)} 次）；"
-                f"估算费用约 ¥{_usg.get('cost_rmb', 0):.4f}"
-                f"（单价：输入 ¥{price_in}/百万、输出 ¥{price_out}/百万 tokens）"
-            )
-
-        if res.get("compare_png") and os.path.isfile(res["compare_png"]):
-            st.markdown("**原图 vs 译文图（左侧原文，右侧红色为新增译文）**")
-            st.image(res["compare_png"], width='stretch')
-
-        if res.get("chart_png") and os.path.isfile(res["chart_png"]):
-            st.markdown("**本次翻译数据统计**")
-            st.image(res["chart_png"], width=800)
-
-        if qa.problems:
-            st.markdown("**问题清单（待人工复核）**")
-            st.write("\n".join(f"- {p}" for p in qa.problems))
-
-        if qa.extra.get("missed_total"):
-            st.warning(f"有 {qa.extra['missed_total']} 处没落中文（下面红框就是漏翻位置，方便人工复核）")
-            for _mp in qa.extra.get("missed_overview", []):
-                if os.path.isfile(_mp):
-                    st.image(_mp, width='stretch')
-            for _c in qa.extra.get("missed_crops", [])[:6]:
-                if os.path.isfile(_c.get("path", "")):
-                    st.image(_c["path"], caption=_c.get("text", ""), width=600)
-
-        if res.get("new_terms"):
-            with st.expander(f"自动新增术语 {len(res['new_terms'])} 条（下一次翻译自动生效）"):
-                st.write("\n".join(f"- {k} = {v}" for k, v in res["new_terms"].items()))
-
-        with st.expander("处理日志"):
-            st.code("\n".join(res["logs"]))
-
-        if os.path.isfile(res["out_path"]):
-            with open(res["out_path"], "rb") as f:
-                st.download_button(
-                    "下载译文文件", f.read(), file_name=os.path.basename(res["out_path"]),
-                    mime="application/octet-stream",
+            _usg = qa.extra.get("usage") or {}
+            if _usg:
+                st.info(
+                    f"本次消耗 tokens：输入 {_usg.get('prompt_tokens', 0):,} / "
+                    f"输出 {_usg.get('completion_tokens', 0):,} / "
+                    f"合计 {_usg.get('total_tokens', 0):,}（API 调用 {_usg.get('api_calls', 0)} 次）；"
+                    f"估算费用约 ¥{_usg.get('cost_rmb', 0):.4f}"
+                    f"（单价：输入 ¥{cfg_default['price_input_per_m']}/百万、"
+                    f"输出 ¥{cfg_default['price_output_per_m']}/百万 tokens）"
                 )
+
+            if res.get("compare_png") and os.path.isfile(res["compare_png"]):
+                st.markdown("**原图 vs 译文图（左侧原文，右侧红色为新增译文）**")
+                st.image(res["compare_png"], width='stretch')
+
+            if res.get("chart_png") and os.path.isfile(res["chart_png"]):
+                st.markdown("**本次翻译数据统计**")
+                st.image(res["chart_png"], width=800)
+
+            if qa.problems:
+                st.markdown("**问题清单（待人工复核）**")
+                st.write("\n".join(f"- {p}" for p in qa.problems))
+
+            if qa.extra.get("missed_total"):
+                st.warning(f"有 {qa.extra['missed_total']} 处没落中文（下面红框就是漏翻位置，方便人工复核）")
+                for _mp in qa.extra.get("missed_overview", []):
+                    if os.path.isfile(_mp):
+                        st.image(_mp, width='stretch')
+                for _c in qa.extra.get("missed_crops", [])[:6]:
+                    if os.path.isfile(_c.get("path", "")):
+                        st.image(_c["path"], caption=_c.get("text", ""), width=600)
+
+            if res.get("new_terms"):
+                with st.expander(f"自动新增术语 {len(res['new_terms'])} 条（下一次翻译自动生效）"):
+                    st.write("\n".join(f"- {k} = {v}" for k, v in res["new_terms"].items()))
+                if job.get("gh_synced"):
+                    st.caption("本次新增术语已写回 GitHub 共享术语表，所有用户下次打开都能用到")
+                else:
+                    st.caption("想让大家共享新增术语：在 Streamlit Secrets 里配置 GITHUB_TOKEN 即可自动写回仓库")
+
+            with st.expander("处理日志"):
+                st.code("\n".join(res["logs"]))
+
+            if os.path.isfile(res["out_path"]):
+                with open(res["out_path"], "rb") as f:
+                    st.download_button(
+                        "下载译文文件", f.read(), file_name=os.path.basename(res["out_path"]),
+                        mime="application/octet-stream",
+                    )
 
 # ======================================================================
 # Tab 2：实证对比（预生成结果）
