@@ -209,8 +209,22 @@ def _merge_multiline_blocks(blocks: List[dict]) -> List[dict]:
     """
     if not blocks:
         return []
+    # 竖排文字/超大标题（高度明显超过常规行高）不参与“同行表格”判定，
+    # 否则一个 40pt 高的竖排字会跨好几行，把旁边说明栏的行误锁成表格导致无法合并
+    _hs_all = sorted(b["height"] for b in blocks)
+    _med_h_all = _hs_all[len(_hs_all) // 2] if _hs_all else 9.0
+    normal_blocks, locked_early = [], []
+    for b in blocks:
+        is_vertical = (b["height"] > 2.2 * _med_h_all
+                       or (b["height"] > 1.6 * max(b["x1"] - b["x0"], 1e-6)
+                           and (b["x1"] - b["x0"]) < 1.8 * _med_h_all))
+        if is_vertical:
+            locked_early.append(b)
+        else:
+            normal_blocks.append(b)
+
     rows: List[List[dict]] = []
-    for b in sorted(blocks, key=lambda x: -x["y_top"]):
+    for b in sorted(normal_blocks, key=lambda x: -x["y_top"]):
         placed_row = False
         for row in rows:
             rb = row[0]
@@ -224,17 +238,18 @@ def _merge_multiline_blocks(blocks: List[dict]) -> List[dict]:
 
     # 表格行判定：同一行里出现图号/图幅号（如 RUM-xx-... / SH01）的，整行锁定不纵向合并
     from .core import _DRAWING_NO_RE, _SHEET_NO_RE
-    _code_re = re.compile(r"RUM[-—–]|SH\d|\b[A-Z]{1,5}[-—–][A-Z0-9]+[-—–][A-Z0-9]+")
+    _code_re = re.compile(r"RUM[-\u2014\u2013]|SH\d|\b[A-Z]{1,5}[-—–][A-Z0-9]+[-—–][A-Z0-9]+")
 
-    # 同一行里「紧挨着」的多个块才算表格多列（相距很远的横向不相关文字不算）
+    # 同一行里「紧挨着」的多个块才算表格多列（相距很远的横向不相关文字不算）；
+    # 图号锁定也只锁它自己所在的那一段，不能把同一水平线远处说明栏的行一起锁死
     singles: List[dict] = []
-    locked: List[dict] = []
+    locked: List[dict] = list(locked_early)
     for row in rows:
-        if any(_code_re.search(b["text"]) for b in row):
-            locked.extend(row)
-            continue
         if len(row) == 1:
-            singles.append(row[0])
+            if _code_re.search(row[0]["text"]):
+                locked.append(row[0])
+            else:
+                singles.append(row[0])
             continue
         row.sort(key=lambda x: x["x0"])
         row_h = max(b["height"] for b in row)
@@ -248,7 +263,7 @@ def _merge_multiline_blocks(blocks: List[dict]) -> List[dict]:
                 chain = [b]
         chains.append(chain)
         for ch in chains:
-            if len(ch) > 1:
+            if len(ch) > 1 or any(_code_re.search(b["text"]) for b in ch):
                 locked.extend(ch)
             else:
                 singles.append(ch[0])
@@ -267,7 +282,7 @@ def _merge_multiline_blocks(blocks: List[dict]) -> List[dict]:
             return False
         if not (0.5 <= nxt["height"] / max(last["height"], 1e-6) <= 2.0):
             return False
-        if abs(nxt["x0"] - cur["x0"]) > 1.3 * h:
+        if abs(nxt["x0"] - cur["x0"]) > 2.3 * h:
             return False
         lt = last["text"].strip()
         nt = nxt["text"].strip()
@@ -408,12 +423,13 @@ def _write_replace(page, page_h: float, src_box: Box, text: str, base_fs: float,
 
 def _try_slots(src_box: Box, text: str, base_fs: float, min_fs: float,
                page_w: float, page_h: float, obstacles: List[Box], placed: List[Box],
-               cfg: Dict, tries: int = 5, prefer: str = "right"):
+               cfg: Dict, tries: int = 5, prefer: str = "right", allow_left: bool = True):
     fs = base_fs
     for _ in range(tries):
         tw = estimate_width(text, fs)
         slot = find_slot(src_box, tw, fs, page_w, page_h, obstacles, placed,
-                         cfg["text_gap"], cfg["page_margin"], prefer=prefer)
+                         cfg["text_gap"], cfg["page_margin"], prefer=prefer,
+                         allow_left=allow_left)
         if slot is not None:
             return slot, fs
         fs2 = shrink_step(fs, min_fs)
@@ -448,10 +464,16 @@ def _ai_plan_page(page, blocks: List[dict], cfg: Dict, log) -> List[dict]:
             "请作为图纸翻译项目经理判断「哪些不翻译」，其余默认全部翻译。\n"
             "只有以下情况才列入 skip：\n"
             "1) 图签/标题栏里的固定字段：公司名/机构名/品牌名、项目名称、签名/设计/校核/批准人、日期/比例/合同号/"
-            "图号/图幅/修订记录、状态栏等；图签里唯一要翻译的是图名（TITLE 对应的内容）；\n"
+            "图号/图幅/修订记录、状态栏等；\n"
+            "   但图签里以下三项必须翻译、不能跳过：\n"
+            "   · 图名（标题栏 DESCRIPTION / TITLE / DRAWING TITLE 对应的内容，如 SECTIONS→剖面图、PLANS→平面图、"
+            "ELEVATIONS→立面图）；\n"
+            "   · 设计阶段（如 ISSUED FOR CONSTRUCTION→施工图阶段）；\n"
+            "   · 图纸类型（如 DESIGN DRAWING→设计图纸、SHOP DRAWING→施工详图）；\n"
             "2) 纯图纸编号/图幅号、纯代号/材质牌号/规格尺寸数字。\n"
-            "特别注意：施工说明、设计说明、技术要求、材料表/管口表表头及内容、设备/管道/阀门标注、节点详图引出标注、"
-            "图例/目录描述等都必须翻译，不要因为文字多、字小或看起来次要就跳过；拿不准时一律保留翻译。\n"
+            "特别注意：施工说明、设计说明、技术要求（含 GENERAL NOTES 整段）、材料表/管口表表头及内容、"
+            "设备/管道/阀门标注、节点详图引出标注、图例/目录描述等都必须翻译，不要因为文字多、字小或看起来次要就跳过；"
+            "拿不准时一律保留翻译。\n"
             "同时观察整图文字密度，给出适合整页译文的字号系数 font_scale（0.55~1.0）："
             "表格/文字密集给 0.6~0.8（矢量图放大仍能看清），空旷清晰给 0.9~1.0。\n"
             '只输出 JSON：{"skip": [{"id": 编号, "reason": "title_block|company|code|signature"}, ...], "font_scale": 0.8}'
@@ -531,8 +553,8 @@ def _ai_plan_page(page, blocks: List[dict], cfg: Dict, log) -> List[dict]:
             if all(i in raw_skip for i in ids):
                 skip_idx.update(ids)
         # 安全阀：如果 AI 跳过超过 75% 的条目，多半是误判，保守起见全部翻译
-        if n and len(skip_idx) > 0.75 * n:
-            log(f"AI 整图规划：模型想跳过 {len(skip_idx)}/{n} 条（超过 75%），疑似误判，改为全部照常翻译")
+        if n and len(skip_idx) > 0.6 * n:
+            log(f"AI 整图规划：模型想跳过 {len(skip_idx)}/{n} 条（超过 60%），疑似误判，改为全部照常翻译")
             return blocks
         kept = [i for i in range(n) if i not in skip_idx]
         log(f"AI 整图规划：整页 {n} 条文字，计划翻译 {len(kept)} 条，跳过 {len(skip_idx)} 条"
@@ -711,7 +733,6 @@ def _place_and_write(page, page_h: float, blocks: List[dict], translations: List
         zh = (zh or "").strip()
         if not zh or zh.upper() == block["text"].strip().upper():
             qa.skipped += 1
-            missed.append(block)
             continue
 
         parts = block.get("parts") or [block]
@@ -752,7 +773,7 @@ def _place_and_write(page, page_h: float, blocks: List[dict], translations: List
                 src_box = Box(p["x0"], p["y_bottom"], p["x1"], p["y_top"])
                 slot, used_fs = _try_slots(
                     src_box, piece, base_fs, _fs_floor, page_w, page_h,
-                    obstacles, placed + tentative, cfg, prefer=prefer)
+                    obstacles, placed + tentative, cfg, prefer=prefer, allow_left=False)
                 if slot is None:
                     ok = False
                     break
@@ -776,26 +797,40 @@ def _place_and_write(page, page_h: float, blocks: List[dict], translations: List
         if written:
             continue
 
-        # 单行块，或多行逐行放不下时的兜底：整句一句放在块旁边
+        # 单行块，或多行逐行放不下时的兜底：整句一句放在块旁边（只允许右/下/上，不许乱漂）
         natural = _std_fs(block["height"])
         base_fs = fit_font_size(natural, cfg["min_font_size"], cfg["max_font_size"])
         src_box = Box(block["x0"], block["y_bottom"], block["x1"], block["y_top"])
         slot, used_fs = _try_slots(src_box, zh, base_fs, _fs_floor,
-                                   page_w, page_h, obstacles, placed, cfg, prefer=prefer)
-        if slot is None:
-            deferred.append({"block": block, "zh": zh})
-            continue
-        x, baseline, box = slot
+                                   page_w, page_h, obstacles, placed, cfg,
+                                   prefer=prefer, allow_left=False)
+        if slot is not None:
+            x, baseline, box = slot
+            try:
+                _write_text(page, page_h, x, baseline, zh, used_fs, font_ok, font_path, cfg)
+                placed.append(box)
+                qa.translated += 1
+                qa.placed += 1
+                continue
+            except Exception as e:  # noqa: BLE001
+                qa.add_problem(f"第 {pno + 1} 页写入失败：{e}")
+
+        # 旁边实在没空位（说明栏/图签/密集表格）：原位白底覆盖英文、框内折行写中文，
+        # 绝不把译文甩到远处图面上造成“飞到别处 / 压图”。
+        ub = Box(min(p["x0"] for p in parts), min(p["y_bottom"] for p in parts),
+                 max(p["x1"] for p in parts), max(p["y_top"] for p in parts))
         try:
-            _write_text(page, page_h, x, baseline, zh, used_fs, font_ok, font_path, cfg)
+            _write_replace(page, page_h, ub, zh,
+                           fit_font_size(_std_fs(min(p["height"] for p in parts)),
+                                         cfg["min_font_size"], cfg["max_font_size"]),
+                           _fs_floor, font_ok, font_path, cfg, cover=True)
+            placed.append(ub)
+            qa.translated += 1
+            qa.placed += 1
+            qa.extra["replace_fallback"] = qa.extra.get("replace_fallback", 0) + 1
         except Exception as e:  # noqa: BLE001
-            qa.no_slot += 1
-            qa.add_problem(f"第 {pno + 1} 页写入失败：{e}")
-            missed.append(block)
-            continue
-        placed.append(box)
-        qa.translated += 1
-        qa.placed += 1
+            qa.add_problem(f"第 {pno + 1} 页原位替换兜底失败：{e}")
+            deferred.append({"block": block, "zh": zh})
 
     # ---------- 兜底：正常位置放不下的，缩到最小字号找「最不挤」的落点，再请 AI 审核能不能贴 ----------
     if deferred:
@@ -839,22 +874,36 @@ def _place_and_write(page, page_h: float, blocks: List[dict], translations: List
     return missed
 
 
+_EMPTY_OK_RE = re.compile(
+    r"copyright|all rights reserved|transmitted or distributed|prior written permission|"
+    r"liability|reliance on or use", re.IGNORECASE)
+
+
 def _repair_missing_translations(blocks: List[dict], translations: List[str], cfg: Dict,
                                  memory: TranslationMemory, log, qa: QAReport) -> List[str]:
-    """AI 复核：对译文缺失/没通过质检的条目重新翻译一遍（放宽数字校验）。"""
-    idx = [i for i, z in enumerate(translations) if not (z or "").strip()]
+    """AI 复核：对译文缺失/没通过质检的条目重新翻译一遍（放宽数字校验）。
+    整批一次送 API（不再逐条串行，省时省 token）；版权/免责声明类本身允许不译，不送修补。"""
+    idx = [i for i, z in enumerate(translations)
+           if not (z or "").strip() and not _EMPTY_OK_RE.search(blocks[i]["text"] or "")]
     if not idx:
         return translations
-    log(f"  AI 复核：{len(idx)} 条译文缺失或未通过质检，正在重新翻译修补…")
+    log(f"  AI 复核：{len(idx)} 条译文缺失或未通过质检，正在批量重新翻译修补…")
     fixed = 0
-    for i in idx:
+    try:
+        size = max(1, int(cfg.get("max_texts_per_request", 8)))
+    except (TypeError, ValueError):
+        size = 8
+    for s in range(0, len(idx), size):
+        chunk = idx[s:s + size]
         try:
-            tr, _ = translate_batch([blocks[i]["text"]], cfg, memory, lenient=True)
+            tr, _ = translate_batch([blocks[i]["text"] for i in chunk], cfg, memory, lenient=True)
         except Exception:  # noqa: BLE001
-            tr = [""]
-        if tr and tr[0].strip():
-            translations[i] = tr[0].strip()
-            fixed += 1
+            tr = [""] * len(chunk)
+        for i, z in zip(chunk, tr):
+            z = (z or "").strip()
+            if z and z.upper() != blocks[i]["text"].strip().upper():
+                translations[i] = z
+                fixed += 1
     log(f"  AI 复核修补完成：{fixed}/{len(idx)} 条")
     qa.extra["repaired"] = qa.extra.get("repaired", 0) + fixed
     return translations
