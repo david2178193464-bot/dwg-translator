@@ -108,6 +108,48 @@ components.html(
         input.dispatchEvent(new Event('change', {bubbles: true}));
       } catch (err) {}
     });
+
+    // 上传框界面文字改成中文（Streamlit 自带英文文案：Upload / Browse files / 200MB per file）
+    var zhMap = [
+      ['Drag and drop files here', '将文件拖到此处'],
+      ['Drag and drop file here', '将文件拖到此处'],
+      ['Drag and drop', '拖放文件到此处'],
+      ['Browse files', '选择文件'],
+      ['Upload', '上传图纸'],
+      ['Reset', '重置'],
+      ['Remove', '移除'],
+      ['Limit 200MB per file', '单个文件最大 200MB']
+    ];
+    function zhFix() {
+      try {
+        var w = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, null, false);
+        var n;
+        while ((n = w.nextNode())) {
+          var t = n.nodeValue;
+          if (!t || !t.trim()) continue;
+          var s = t.indexOf('200MB per file');
+          if (s >= 0) {
+            n.nodeValue = t.replace(/Limit\s+/i, '').replace('200MB per file',
+              '单个文件最大 200MB').replace(/[•·]\s*PDF,\s*DXF,\s*DWG/i,
+              ' • 支持 PDF / DXF / DWG');
+            continue;
+          }
+          for (var i = 0; i < zhMap.length; i++) {
+            if (t.trim() === zhMap[i][0]) {
+              n.nodeValue = t.replace(zhMap[i][0], zhMap[i][1]);
+              break;
+            }
+          }
+        }
+      } catch (err) {}
+    }
+    zhFix();
+    var timer = null;
+    var mo = new MutationObserver(function () {
+      clearTimeout(timer);
+      timer = setTimeout(zhFix, 80);
+    });
+    mo.observe(doc.body, {childList: true, subtree: true, characterData: true});
   } catch (err) {}
 })();
 </script>
