@@ -221,5 +221,12 @@
  "DESIGNCONSULTANT": "设计咨询单位",
  "CLEAR": "净",
  "PROJECTTITLE": "项目标题",
- "DRAWINGTITLE": "图纸标题"
+ "DRAWINGTITLE": "图纸标题",
+ "RISER": "立管",
+ "MCC ROOM": "马达控制中心室",
+ "DISTRIBUTION BOARD": "配电箱",
+ "SIZED CLEAR E27 LAMPS": "标准规格透明E27灯泡",
+ "DETECTOR": "探测器",
+ "RETRACTIVE LIGHT SWITCH": "自复位照明开关",
+ "LEGEND": "图例"
 }
