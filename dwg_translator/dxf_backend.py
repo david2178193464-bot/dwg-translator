@@ -99,6 +99,134 @@ def fix_broken_materials(doc) -> None:
         pass
 
 
+def fix_paper_viewports(doc) -> int:
+    """修复 LibreDWG 转出 DXF 的布局视口错位：新版/旧版都会把「模型空间浮动视口」写在第一位并标成 id=1，
+    而 AutoCAD 规定 id=1/第一个 VIEWPORT 必须是图纸空间主视口，结果打开布局一片空白（模型内容不显示）。
+    这里把浮动视口重编号为 >=2，并把主视口放到第一位（覆盖整张图纸、view_center=图纸中心）。"""
+    try:
+        from ezdxf import bbox as _bbox
+    except Exception:  # noqa: BLE001
+        return 0
+    fixed = 0
+    for layout in doc.layouts:
+        try:
+            if getattr(layout, "name", "") == "Model":
+                continue
+            vps = [e for e in layout if e.is_alive and e.dxftype() == "VIEWPORT"]
+        except Exception:  # noqa: BLE001
+            continue
+        if not vps:
+            continue
+        # 图纸空间非视口实体的范围（即图纸/图框范围）
+        try:
+            others = [e for e in layout if e.is_alive and e.dxftype() != "VIEWPORT"]
+            ext = _bbox.extents(others) if others else None
+        except Exception:  # noqa: BLE001
+            ext = None
+        if ext is not None and ext.has_data:
+            px0, py0 = ext.extmin.x, ext.extmin.y
+            px1, py1 = ext.extmax.x, ext.extmax.y
+        else:
+            try:
+                pw = float(layout.dxf_layout.dxf.paper_width) or 841.0
+                ph = float(layout.dxf_layout.dxf.paper_height) or 594.0
+            except Exception:  # noqa: BLE001
+                pw, ph = 841.0, 594.0
+            px0, py0, px1, py1 = 0.0, 0.0, pw, ph
+        pw, ph = max(px1 - px0, 1.0), max(py1 - py0, 1.0)
+        pcx, pcy = (px0 + px1) / 2.0, (py0 + py1) / 2.0
+
+        floating, paperish = [], []
+        for vp in vps:
+            try:
+                c = vp.dxf.center
+                vc = vp.dxf.view_center_point
+                vh = float(vp.dxf.view_height or 0.0)
+                h = float(vp.dxf.height or 0.0)
+                w = float(vp.dxf.width or 0.0)
+                tol = 0.02 * max(pw, ph)
+                # 视口中心在图纸内、且视野与视口框同量级 → 疑似主视口（LibreDWG 写成一个 12x9 的小占位符）
+                is_paperish = (abs(vc.x - c.x) <= tol and abs(vc.y - c.y) <= tol
+                               and (vh <= max(h, 1.0) * 5.0 or vh <= 0.0))
+                if w < 30 and h < 30 and is_paperish:
+                    is_paperish = True
+                if is_paperish:
+                    paperish.append(vp)
+                else:
+                    floating.append(vp)
+            except Exception:  # noqa: BLE001
+                floating.append(vp)
+
+        if not floating and len(paperish) == 1:
+            # 只有一个正常主视口（没有被 LibreDWG 写错的浮动视口）时不动它
+            vp = paperish[0]
+            if vp.dxf.get("id", 0) == 1 and vp.dxf.get("status", 0) == 1:
+                continue
+
+        # 1) 浮动（模型空间）视口统一重编号 >=2、状态 2
+        nid = 2
+        for vp in floating:
+            vp.dxf.id = nid
+            try:
+                if int(vp.dxf.get("status", 2)) != 0:
+                    vp.dxf.status = 2
+            except Exception:  # noqa: BLE001
+                pass
+            nid += 1
+            fixed += 1
+
+        # 2) 主视口：复用占位符或新建，放第一位、id=1、覆盖整张图纸
+        main = None
+        for vp in paperish:
+            if vp.dxf.get("id", 0) == 1 or vp.dxf.get("status", 0) == 1:
+                main = vp
+                break
+        if main is None and paperish:
+            main = paperish[0]
+        # 多余的占位视口删除，避免干扰
+        for vp in paperish:
+            if vp is main:
+                continue
+            try:
+                layout.delete_entity(vp)
+            except Exception:  # noqa: BLE001
+                pass
+        if main is None:
+            try:
+                main = layout.add_viewport(center=(pcx, pcy), size=(pw, ph),
+                                           view_center_point=(pcx, pcy), view_height=ph)
+            except Exception:  # noqa: BLE001
+                continue
+        try:
+            main.dxf.id = 1
+            main.dxf.status = 1
+            main.dxf.flags = 557088  # AutoCAD 主视口默认 flags
+            main.dxf.layer = "Defpoints" if "Defpoints" in doc.layers else "0"
+            main.dxf.center = (pcx, pcy, 0.0)
+            main.dxf.width = pw
+            main.dxf.height = ph
+            main.dxf.view_center_point = (pcx, pcy)
+            main.dxf.view_height = ph
+            main.dxf.view_direction_vector = (0.0, 0.0, 1.0)
+            main.dxf.view_target_point = (0.0, 0.0, 0.0)
+            # 移到实体空间最前面（CAD 把第一个 VIEWPORT 当主视口）
+            try:
+                esp = layout.entity_space
+                esp.remove(main)
+                esp.insert(0, main)
+            except Exception:  # noqa: BLE001
+                try:
+                    layout.entity_space.pop()
+                    layout.entity_space.insert(0, main)
+                except Exception:  # noqa: BLE001
+                    pass
+            layout.dxf_layout.dxf.viewport_handle = main.dxf.handle
+            fixed += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return fixed
+
+
 def _mtext_plain(entity) -> str:
     """MTEXT 取纯文本：去掉 {\\fArial|...;...} 这类格式码。"""
     try:
@@ -344,6 +472,10 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             log(f"读取失败：{e2}")
             qa.add_problem(f"读取失败：{e2}")
             return qa, logs
+
+    n_vp = fix_paper_viewports(doc)
+    if n_vp:
+        log(f"已修复布局视口（主视口/浮动视口错位）{n_vp} 处")
 
     all_items = collect_entities(doc, cfg["skip_layers"], cfg["include_block_text"])
     items = []
