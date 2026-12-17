@@ -181,14 +181,19 @@ _SKIP_PATTERNS = [
 
 _DXF_CODE_MAP = {"%%d": "°", "%%c": "Ø", "%%p": "±"}
 _DXF_TOGGLE_RE = re.compile(r"%%[uUoOkK]", re.IGNORECASE)
+_DXF_UNICODE_RE = re.compile(r"\\U\+([0-9A-Fa-f]{4})")
 
 
 def clean_dxf_text(text: str) -> str:
-    """解码 DXF 里的 %%d/%%c/%%p 符号，去掉 %%u 等开关码。"""
+    """解码 DXF 里的 %%d/%%c/%%p 符号、\\U+XXXX 转义，去掉 %%u 等开关码。"""
     s = (text or "").strip()
     for k, v in _DXF_CODE_MAP.items():
         s = s.replace(k, v).replace(k.upper(), v)
     s = _DXF_TOGGLE_RE.sub("", s)
+    try:
+        s = _DXF_UNICODE_RE.sub(lambda m: chr(int(m.group(1), 16)), s)
+    except Exception:  # noqa: BLE001
+        pass
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -398,7 +403,14 @@ def _build_prompt(texts: List[str], profession: str, glossary: Dict) -> str:
         "数字、单位、尺寸、符号、图号、代号原样保留，不得改动或新增数字。",
         "译文中用 ⟨1⟩ ⟨2⟩ 占位符代表数字，位置和数量必须与原文一致。",
         "译文简洁：短标注用工程短语，完整句子/多行说明请译成通顺专业的中文句子。",
-        "公司名、版权、地址、标语返回空译文。",
+        "结合所属专业的工程语境意译，不要生硬字面直译（如娱乐/游乐建筑里 ATTRACTION 指游乐设施/游乐区而非“吸引力”，"
+        "MARQUEE=雨篷，PORTAL=门廊，FEC=家庭娱乐中心）。",
+        "原文来自 CAD 文字层，单词可能被多余空格或断行拆开（如 IN F ROM=IN FROM、TAN K=TANK、ROA D=ROAD），"
+        "请按正确拼写理解后翻译，不要把拆开的字母逐段直译。",
+        "公司名、人名、地址、纯代号直接保留原文或返回空；列入待翻译的说明文字都要给出译文。",
+        "常见标题栏术语固定译法：SECTION/SECTIONS=剖面图，ELEVATION/ELEVATIONS=立面图，PLAN/PLANS=平面图，"
+        "ISSUED FOR CONSTRUCTION=施工图阶段，DESIGN DRAWING=设计图纸，DRAWING TITLE=图纸名称，PHASE=设计阶段，"
+        "DISTRICT=分区，DESCRIPTION=图名，GENERAL NOTES=总说明。",
         "严格按编号输出「编号. 译文」，不要解释、不要额外编号。",
     ]
     if gloss_lines:
@@ -652,10 +664,12 @@ def find_slot(
     gap: float,
     margin: float,
     prefer: str = "right",
+    allow_left: bool = True,
 ) -> Optional[Tuple[float, float, Box]]:
     """
     找落点：按 prefer 指定首选方向，其余方向依次兜底。
     边界外、压原文障碍、压已放译文都跳过。返回 (x, baseline, 落点矩形)。
+    allow_left=False 时不往原文左侧硬塞（右侧说明栏/图签区左侧就是图面，硬塞会把译文甩到别的图上）。
     """
     h = font_size
     right = (block.x1 + gap, block.y_bottom)
@@ -663,10 +677,15 @@ def find_slot(
     above = (block.x0, block.y_top + gap + h * 0.2)
     left = (block.x0 - gap - text_width, block.y_bottom)
 
-    order = {"right": [right, below, above, left],
-             "above": [above, right, below, left],
-             "below": [below, right, above, left]}
-    candidates = order.get(prefer, [right, below, above, left])
+    if allow_left:
+        order = {"right": [right, below, above, left],
+                 "above": [above, right, below, left],
+                 "below": [below, right, above, left]}
+    else:
+        order = {"right": [right, below, above],
+                 "above": [above, right, below],
+                 "below": [below, right, above]}
+    candidates = order.get(prefer, order["right"])
 
     for x, baseline in candidates:
         box = Box(x, baseline - h * 0.2, x + text_width, baseline + h * 0.8)
