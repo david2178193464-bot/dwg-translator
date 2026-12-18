@@ -87,6 +87,24 @@ def _filter_manual_boxes(blocks: List[dict], page_w: float, page_h: float,
     return kept, skipped
 
 
+def _dedupe_repeated_blocks(blocks: List[dict]) -> Tuple[List[dict], int]:
+    """相同原文只保留第一次出现的块（避免同一标注在图上重复翻译/重复落图）。"""
+    seen = set()
+    kept: List[dict] = []
+    removed = 0
+    for b in blocks:
+        key = re.sub(r"\s+", " ", str(b.get("text", ""))).strip().upper()
+        alt = re.sub(r"^[A-Z]\s+(?=[WLHD]\d)", "", key)
+        if key and (key in seen or alt in seen):
+            removed += 1
+            continue
+        if key:
+            seen.add(key)
+            seen.add(alt)
+        kept.append(b)
+    return kept, removed
+
+
 def _group_rows(words: List[dict], gap_factor: float = 1.8) -> List[dict]:
     """把词按行合并成块（words 的坐标约定：bottom/top 为自下而上的 y）。"""
     rows: Dict[int, list] = {}
@@ -1027,6 +1045,7 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
         _pdf_manual_boxes = _pdf_manual_boxes.get("norm") or _pdf_manual_boxes.get("boxes") or []
     if not isinstance(_pdf_manual_boxes, (list, tuple)):
         _pdf_manual_boxes = []
+    _dedupe_rep = bool(raw_cfg.get("dedupe_repeated_text", True))
     cfg = validate_config(config)
     logs: List[str] = []
     qa = QAReport()
@@ -1111,6 +1130,12 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
                 qa.extra["plan_skipped"] = (qa.extra.get("plan_skipped", 0)
                                              + before_plan - len(blocks))
 
+            # 相同原文只翻译/落图一次（例如多个相同家具尺寸标注只翻第一处）
+            if _dedupe_rep and blocks:
+                blocks, _dup_n = _dedupe_repeated_blocks(blocks)
+                if _dup_n:
+                    log(f"第 {pno + 1} 页：相同原文只翻译一次，跳过重复文字 {_dup_n} 处")
+
             qa.total += len(blocks)
             log(f"第 {pno + 1} 页：确认待翻译 {len(blocks)} 条", 0.04 + 0.02 * pno / n_pages)
             if not blocks:
@@ -1167,7 +1192,7 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
             log(f"已落图 {qa.placed} 处，无空位 {qa.no_slot} 处", 0.99)
         except Exception as e:  # noqa: BLE001
             log(f"保存失败：{e}")
-            qa.add_problem(f"保存失败: {e}")
+            qa.add_problem(f"保存失败：{e}")
     finally:
         doc.close()
 
