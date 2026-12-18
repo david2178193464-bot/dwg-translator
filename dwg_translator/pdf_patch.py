@@ -1,0 +1,94 @@
+# -*- coding: utf-8 -*-
+"""PDF 后端中译英兼容补丁：不替换原 pdf_backend.py，仅运行时包装少量函数。
+
+作用：
+- 让 PDF 后端按配置的 direction 过滤待翻译文本（中译英只翻含汉字的条目）；
+- 中译英时英文字体优先用 Arial / DejaVuSans，英文按单词折行而不是逐字符断词；
+- 用线程局部变量保存方向，多用户并发互不干扰。
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+
+from . import pdf_backend as pb
+from .core import estimate_width, resolve_latin_font_path, should_translate
+
+_TLS = threading.local()
+
+
+def _dir() -> str:
+    return getattr(_TLS, "direction", "en2zh")
+
+
+def _should(text: str, direction: str = None) -> bool:
+    return should_translate(text, direction or _dir())
+
+
+def _wrap(text: str, max_w: float, fs: float):
+    if _dir() != "zh2en":
+        return _ORIG_WRAP(text, max_w, fs)
+    lines = []
+    for para in (text or "").split("\n"):
+        cur = ""
+        for word in para.split():
+            cand = (cur + " " + word).strip()
+            if not cur or estimate_width(cand, fs) <= max_w:
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = word
+            while estimate_width(cur, fs) > max_w and len(cur) > 1:
+                cut = len(cur)
+                while cut > 1 and estimate_width(cur[:cut], fs) > max_w:
+                    cut -= 1
+                lines.append(cur[:cut])
+                cur = cur[cut:]
+        if cur or not lines:
+            lines.append(cur)
+    return lines
+
+
+def _write_text(page, page_h, x, baseline, text, fs, font_ok, font_path, cfg):
+    latin = _dir() == "zh2en"
+    path = resolve_latin_font_path("") if latin else font_path
+    ok = bool(path) and os.path.isfile(path)
+    kw = dict(fontsize=fs, color=tuple(cfg["text_color"]))
+    if ok:
+        page.insert_text(pb.fitz.Point(x, page_h - baseline), text,
+                         fontname="cnfont", fontfile=path, **kw)
+    else:
+        page.insert_text(pb.fitz.Point(x, page_h - baseline), text,
+                         fontname="helv" if latin else "china-s", **kw)
+
+
+_ORIG_PROCESS = pb.process_pdf
+_ORIG_WRAP = pb._wrap_cjk
+_APPLIED = False
+
+
+def apply() -> None:
+    global _APPLIED
+    if _APPLIED:
+        return
+    _APPLIED = True
+    pb.should_translate = _should
+    pb._wrap_cjk = _wrap
+    pb._write_text = _write_text
+
+    def process_pdf(input_path, output_path, config, progress_cb=None):
+        _TLS.direction = (config or {}).get("direction", "en2zh")
+        try:
+            return _ORIG_PROCESS(input_path, output_path, config, progress_cb=progress_cb)
+        finally:
+            _TLS.direction = "en2zh"
+
+    pb.process_pdf = process_pdf
+    try:
+        import sys
+        pkg = sys.modules.get("dwg_translator")
+        if pkg is not None:
+            pkg.process_pdf = process_pdf
+    except Exception:
+        pass

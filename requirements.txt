@@ -5,4 +5,8 @@ pymupdf>=1.24
 requests>=2.31
 numpy>=1.24
 pillow>=10.0
+python-docx>=1.1
+openpyxl>=3.1
+
+# 可选：PDF 无文字层时的 OCR 兜底（体积较大）。不装也能正常翻译 DXF / 有文字层的 PDF。
 rapidocr_onnxruntime>=1.3
