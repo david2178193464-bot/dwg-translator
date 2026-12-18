@@ -260,7 +260,7 @@ def fix_paper_viewports(doc) -> int:
 
 
 def _mtext_plain(entity) -> str:
-    """MTEXT 取纯文本：去掉 {\\fArial|...;...} 这类格式码。"""
+    """MTEXT 取纯文本：去掉 {\fArial|...;...} 这类格式码。"""
     try:
         return entity.plain_text() or ""
     except Exception:
@@ -468,6 +468,35 @@ def _translate_unique(items: List[dict], cfg: Dict, memory: TranslationMemory,
     return result_map, problems, len(unique_texts)
 
 
+def filter_right_title_block(items: List[dict], ratio: float) -> Tuple[List[dict], int]:
+    """CAD 图纸：按布局图面总宽，把最右侧 ratio 宽度内的文字（图框/标题栏/说明/Logo 等）排除不翻译。
+    返回 (保留条目, 被排除条数)。ratio<=0 时原样返回。"""
+    if not items or ratio <= 0:
+        return items, 0
+    ext: Dict[str, List[float]] = {}
+    for it in items:
+        b = it["box"]
+        name = it.get("layout_name", "Model")
+        x0, x1 = ext.get(name, [b.x0, b.x1])
+        ext[name] = [min(x0, b.x0), max(x1, b.x1)]
+    kept: List[dict] = []
+    skipped = 0
+    for it in items:
+        b = it["box"]
+        x0, x1 = ext[it.get("layout_name", "Model")]
+        width = x1 - x0
+        if width <= 0:
+            kept.append(it)
+            continue
+        threshold = x1 - ratio * width
+        cx = (b.x0 + b.x1) / 2.0
+        if cx > threshold:
+            skipped += 1
+            continue
+        kept.append(it)
+    return kept, skipped
+
+
 def process_dxf(input_path: str, output_path: str, config: Dict,
                 progress_cb: Optional[Callable[..., None]] = None,
                 ) -> Tuple[QAReport, List[str]]:
@@ -475,6 +504,15 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     处理单个 DXF。返回 QA 报告和日志列表。
     模型空间和图纸空间布局都会处理；译文写进各布局的独立图层 CN_TRANSLATION（红色），不改原图元。
     """
+    raw_cfg = config if isinstance(config, dict) else {}
+    _tb_mode = str(raw_cfg.get("cad_title_block", "skip") or "skip")
+    if _tb_mode not in {"skip", "translate"}:
+        _tb_mode = "skip"
+    try:
+        _tb_ratio = float(raw_cfg.get("cad_right_ratio", 0.30))
+    except (TypeError, ValueError):
+        _tb_ratio = 0.30
+    _tb_ratio = max(0.05, min(0.7, _tb_ratio))
     cfg = validate_config(config)
     direction = cfg.get("direction", "en2zh")
     trans_layer = EN_TRANSLATION_LAYER if direction == "zh2en" else TRANSLATION_LAYER
@@ -523,6 +561,10 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 items.append(it)
             elif cleaned == src:
                 items.append(it)
+    if _tb_mode == "skip" and _tb_ratio > 0:
+        items, _skipped_right = filter_right_title_block(items, _tb_ratio)
+        if _skipped_right:
+            log(f"按设置跳过右侧图框区域文字 {_skipped_right} 处（右侧 {int(round(_tb_ratio * 100))}% 宽度不翻译）")
     qa.total = len(items)
     qa.extra["all_text"] = len(all_items)
     _lay_names = sorted({it["layout_name"] for it in all_items})
