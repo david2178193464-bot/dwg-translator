@@ -7,30 +7,48 @@
   #wrap { width: 100%; box-sizing: border-box; }
   #stage { position: relative; width: 100%; line-height: 0; border: 1px solid #d0d7de; border-radius: 6px; overflow: hidden; background: #ffffff; cursor: crosshair; touch-action: none; user-select: none; }
   #img { display: block; width: 100%; height: auto; pointer-events: none; user-select: none; -webkit-user-drag: none; }
-  #box { position: absolute; display: none; box-sizing: border-box; border: 2px solid #e11d48; background: rgba(225, 29, 72, 0.16); pointer-events: none; }
-  #box::after { content: "不翻译区域"; position: absolute; left: 4px; top: 4px; font-size: 12px; line-height: 1.2; color: #fff; background: #e11d48; padding: 1px 5px; border-radius: 3px; white-space: nowrap; }
-  #bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; font-size: 13px; color: #374151; flex-wrap: wrap; }
-  #info { flex: 1; min-width: 200px; }
-  #clear { border: 1px solid #d0d7de; background: #f6f8fa; color: #374151; border-radius: 5px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
-  #clear:hover { background: #eaeef2; }
+  #layer { position: absolute; inset: 0; pointer-events: none; }
+  .box { position: absolute; display: block; box-sizing: border-box; border: 2px solid #e11d48; background: rgba(225, 29, 72, 0.16); pointer-events: none; }
+  .box .tag { position: absolute; left: 3px; top: 3px; font-size: 12px; line-height: 1.2; color: #fff; background: #e11d48; padding: 1px 5px; border-radius: 3px; white-space: nowrap; }
+  .box.temp { border-style: dashed; background: rgba(225, 29, 72, 0.10); }
+  #bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 13px; color: #374151; flex-wrap: wrap; }
+  #info { flex: 1; min-width: 180px; }
+  #btns { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  button { border: 1px solid #d0d7de; background: #f6f8fa; color: #374151; border-radius: 5px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #eaeef2; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  #confirm { background: #16a34a; border-color: #15803d; color: #fff; font-weight: 600; }
+  #confirm:hover { background: #15803d; }
   #hint { color: #6b7280; font-size: 12px; margin-top: 4px; }
 </style>
 </head>
 <body>
 <div id="wrap">
-  <div id="stage"><img id="img" alt="" draggable="false"><div id="box"></div></div>
-  <div id="bar"><span id="info">在预览图上按住鼠标拖动，框出不需要翻译的区域（例如右侧图框 / 标题栏）</span><button id="clear" type="button">清除框选</button></div>
-  <div id="hint">提示：重新拖动会替换原框选；不框选时翻译会自动识别右侧图框。</div>
+  <div id="stage"><img id="img" alt="" draggable="false"><div id="layer"></div></div>
+  <div id="bar">
+    <span id="info">在预览图上按住鼠标拖动，可多次框选不需要翻译的区域</span>
+    <span id="btns">
+      <button id="undo" type="button">↶ 撤销上一个</button>
+      <button id="clear" type="button">🗑 清空全部</button>
+      <button id="confirm" type="button">✅ 确认框选</button>
+    </span>
+  </div>
+  <div id="hint">每拖一次就新增一个框（例如右侧图签 + 底部说明各框一个）；框选完成后点「✅ 确认框选」才生效，未确认不会应用。</div>
 </div>
 <script>
 (function () {
   var args = {};
-  var current = null;   // 已提交的框（归一化 0~1）
+  var boxes = [];        // 已画好的归一化矩形列表（草稿/当前显示）
   var dragging = false;
   var dragStart = null;
   var dragRect = null;
-  var cleared = false;
-  var lastSent = null;
+  var img = document.getElementById("img");
+  var stage = document.getElementById("stage");
+  var layer = document.getElementById("layer");
+  var info = document.getElementById("info");
+  var undoBtn = document.getElementById("undo");
+  var clearBtn = document.getElementById("clear");
+  var confirmBtn = document.getElementById("confirm");
 
   function post(msg) {
     msg.isStreamlitMessage = true;
@@ -43,32 +61,49 @@
   }
   function setValue(v) { post({type: "streamlit:setComponentValue", value: v, dataType: "json"}); }
   function clamp(v) { return Math.max(0, Math.min(1, v)); }
-
-  var img = document.getElementById("img");
-  var stage = document.getElementById("stage");
-  var box = document.getElementById("box");
-  var info = document.getElementById("info");
-
-  function activeBox() {
-    if (dragging) return dragRect;
-    if (current) return current;
-    if (cleared) return null;
-    return args.box || null;
+  function round4(v) { return Math.round(v * 10000) / 10000; }
+  function sanitize(list) {
+    var out = [];
+    if (!Array.isArray(list)) return out;
+    for (var i = 0; i < list.length; i++) {
+      var b = list[i] || {};
+      if (b.x0 === undefined || b.y0 === undefined || b.x1 === undefined || b.y1 === undefined) continue;
+      var x0 = clamp(Number(b.x0)), y0 = clamp(Number(b.y0));
+      var x1 = clamp(Number(b.x1)), y1 = clamp(Number(b.y1));
+      if (x1 - x0 < 0.005 || y1 - y0 < 0.005) continue;
+      out.push({x0: round4(Math.min(x0, x1)), y0: round4(Math.min(y0, y1)),
+                x1: round4(Math.max(x0, x1)), y1: round4(Math.max(y0, y1))});
+    }
+    return out;
   }
   function draw() {
-    var b = activeBox();
-    if (!b) {
-      box.style.display = "none";
-      info.textContent = "在预览图上按住鼠标拖动，框出不需要翻译的区域（例如右侧图框 / 标题栏）";
-      return;
+    layer.innerHTML = "";
+    var all = boxes.slice();
+    if (dragging && dragRect) all.push(dragRect);
+    for (var i = 0; i < all.length; i++) {
+      var b = all[i];
+      var el = document.createElement("div");
+      el.className = "box" + ((dragging && i === all.length - 1) ? " temp" : "");
+      el.style.left = (clamp(b.x0) * 100) + "%";
+      el.style.top = (clamp(b.y0) * 100) + "%";
+      el.style.width = ((clamp(b.x1) - clamp(b.x0)) * 100) + "%";
+      el.style.height = ((clamp(b.y1) - clamp(b.y0)) * 100) + "%";
+      var tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "不翻译 " + (i + 1);
+      el.appendChild(tag);
+      layer.appendChild(el);
     }
-    box.style.display = "block";
-    box.style.left = (clamp(b.x0) * 100) + "%";
-    box.style.top = (clamp(b.y0) * 100) + "%";
-    box.style.width = ((clamp(b.x1) - clamp(b.x0)) * 100) + "%";
-    box.style.height = ((clamp(b.y1) - clamp(b.y0)) * 100) + "%";
-    info.textContent = "已框选：左 " + Math.round(b.x0 * 100) + "% → 右 " + Math.round(b.x1 * 100) +
-      "%，上 " + Math.round(b.y0 * 100) + "% → 下 " + Math.round(b.y1 * 100) + "%（框内文字不翻译）";
+    var n = boxes.length;
+    if (n > 0) {
+      info.textContent = "已框选 " + n + " 个不翻译区域（可继续拖动添加；点「✅ 确认框选」后才生效）";
+    } else {
+      info.textContent = "在预览图上按住鼠标拖动，可多次框选不需要翻译的区域";
+    }
+    undoBtn.disabled = n === 0;
+    clearBtn.disabled = n === 0;
+    confirmBtn.disabled = n === 0;
+    confirmBtn.textContent = "✅ 确认框选" + (n > 0 ? "（" + n + "）" : "");
   }
   function pos(e) {
     var r = stage.getBoundingClientRect();
@@ -84,8 +119,6 @@
     dragStart = p;
     dragRect = {x0: p.x, y0: p.y, x1: p.x, y1: p.y};
     dragging = true;
-    current = null;
-    cleared = false;
     draw();
   });
   stage.addEventListener("pointermove", function (e) {
@@ -105,33 +138,37 @@
     dragStart = null;
     dragRect = null;
     if (!b || (b.x1 - b.x0) < 0.01 || (b.y1 - b.y0) < 0.01) {
-      current = null;
       draw();
       return;
     }
     var norm = {
-      x0: Math.round(b.x0 * 10000) / 10000, y0: Math.round(b.y0 * 10000) / 10000,
-      x1: Math.round(b.x1 * 10000) / 10000, y1: Math.round(b.y1 * 10000) / 10000
+      x0: round4(Math.min(b.x0, b.x1)), y0: round4(Math.min(b.y0, b.y1)),
+      x1: round4(Math.max(b.x0, b.x1)), y1: round4(Math.max(b.y0, b.y1))
     };
-    current = norm;
+    boxes.push(norm);
     draw();
-    lastSent = norm;
-    setValue(norm);
+    setValue({action: "draft", boxes: boxes});
   }
   stage.addEventListener("pointerup", finishDrag);
   stage.addEventListener("pointercancel", function (e) {
     dragging = false; dragStart = null; dragRect = null; draw();
   });
 
-  document.getElementById("clear").addEventListener("click", function () {
-    current = null;
-    dragging = false;
-    dragStart = null;
-    dragRect = null;
-    cleared = true;
+  undoBtn.addEventListener("click", function () {
+    if (!boxes.length) return;
+    boxes.pop();
     draw();
-    lastSent = null;
-    setValue({cleared: true});
+    setValue({action: "draft", boxes: boxes});
+  });
+  clearBtn.addEventListener("click", function () {
+    boxes = [];
+    dragging = false; dragStart = null; dragRect = null;
+    draw();
+    setValue({action: "confirm", boxes: []});
+  });
+  confirmBtn.addEventListener("click", function () {
+    if (!boxes.length) return;
+    setValue({action: "confirm", boxes: boxes});
   });
 
   window.addEventListener("message", function (event) {
@@ -141,12 +178,8 @@
     if (args.image && img.getAttribute("src") !== args.image) {
       img.src = args.image;
     }
-    if (args.clearNonce !== undefined) {
-      // 新的组件实例重置：保留后端传入的 box
-      cleared = false;
-    }
-    current = null;
-    dragging = false;
+    boxes = sanitize(args.boxes || []);
+    dragging = false; dragStart = null; dragRect = null;
     draw();
     setHeight();
   });
@@ -156,6 +189,7 @@
     new ResizeObserver(function () { setHeight(); }).observe(document.getElementById("wrap"));
   }
   window.addEventListener("resize", setHeight);
+  draw();
   setReady();
 })();
 </script>
