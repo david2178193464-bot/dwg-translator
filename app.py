@@ -283,6 +283,7 @@ DW_DEFAULTS = {
     "ocr_mode": "auto",
     "ai_review": True,
     "ai_plan": True,
+    "dedupe_repeated_text": True,
     "skip_text": "\n".join(sorted(cfg_default["skip_layers"])),
     "glossary_text": ("SAFETY VALVE=安全阀\nMAN HOLE=人孔\nDUCT=管道\nSTIFFENER RING=加强环\n"
                       "ADJUST RING=调整环\nEXPANSION JOINT=膨胀节\nFLANGE=法兰"),
@@ -485,7 +486,7 @@ with st.sidebar:
                 type=["jpg", "jpeg", "png", "webp", "bmp"],
                 key="bg_custom_upload",
             )
-            st.caption("上传后自动铺满页面背景（只缩放到合适大小，不改格式）。")
+            st.caption("上传后自动生成壁纸效果：模糊铺满全屏打底 + 居中完整显示原图（不裁剪、不留白边）。")
         st.caption("默认：蜡笔小新；切换后立即生效。")
 
     # 术语词典可视化数据（共享+自动）
@@ -507,6 +508,7 @@ with st.sidebar:
     ocr_mode = dw_state["ocr_mode"]
     ai_review = dw_state["ai_review"]
     ai_plan = dw_state["ai_plan"]
+    dedupe_repeated = bool(dw_state.get("dedupe_repeated_text", True))
     target_lang = file_state["target_lang"]
     file_batch = file_state["batch_size"]
     file_conc = file_state["concurrency"]
@@ -554,6 +556,10 @@ with st.sidebar:
             make_compare = st.checkbox("生成原图 vs 译文对比图（渲染较慢，想用再开）",
                                        value=bool(dw_state["make_compare"]), key="dw_cmp_w",
                                        help="默认关闭以缩短处理时间；勾选后额外渲染一张对比图")
+            dedupe_repeated = st.checkbox(
+                "相同原文只翻译一次（重复标注去重，版面更整洁）",
+                value=bool(dw_state.get("dedupe_repeated_text", True)), key="dw_dedupe_w",
+                help="同一页/同一布局里出现多次的完全相同文字（如多个相同家具尺寸标注），只翻译并落图第一处，其余保持原文；适用于 CAD 和 PDF 图纸")
             out_formats = st.multiselect(
                 "翻译后输出格式（可多选）", ["DXF", "DWG", "PDF"],
                 default=dw_state["out_formats"],
@@ -680,6 +686,7 @@ with st.sidebar:
             "visual_review": visual_review_on, "visual_auto_fix": visual_auto_fix,
             "cover_ratio": cover_ratio, "title_block_only": title_block_only,
             "ocr_mode": ocr_mode, "ai_review": ai_review, "ai_plan": ai_plan,
+            "dedupe_repeated_text": dedupe_repeated,
             "skip_text": skip_text, "glossary_text": glossary_text,
             "cad_title_block": cad_tb_mode, "cad_right_ratio": cad_right_ratio,
         })
@@ -747,15 +754,26 @@ if _bg_choice == BG_CUSTOM_LABEL and not _bg_url:
     st.caption("已选择自定义背景：请在左侧「🎨 页面背景」里上传一张图片，或切回内置背景。")
 
 if _bg_url:
+    # 壁纸效果：底层用同一张图放大模糊铺满全屏（消灭白边），上层居中 contain 完整显示原图（不裁剪）
     st.markdown(
         "<style>\n"
-        ".stApp {\n"
-        f'  background-image: linear-gradient(rgba(255,255,255,0.42), rgba(255,255,255,0.42)), url("{_bg_url}") !important;\n'
-        "  background-size: contain !important;\n"
+        "html, body { background-color: #eef0f4 !important; }\n"
+        ".stApp { background: transparent !important; }\n"
+        ".stApp::before {\n"
+        "  content: \"\"; position: fixed; inset: -60px; z-index: -2; pointer-events: none;\n"
+        f'  background-image: url("{_bg_url}") !important;\n'
+        "  background-size: cover !important;\n"
         "  background-position: center center !important;\n"
         "  background-repeat: no-repeat !important;\n"
-        "  background-attachment: fixed !important;\n"
-        "  background-color: #f4f5f8 !important;\n"
+        "  filter: blur(24px) brightness(1.05) !important;\n"
+        "  transform: scale(1.12);\n"
+        "}\n"
+        ".stApp::after {\n"
+        "  content: \"\"; position: fixed; inset: 0; z-index: -1; pointer-events: none;\n"
+        f'  background-image: linear-gradient(rgba(255,255,255,0.32), rgba(255,255,255,0.32)), url("{_bg_url}") !important;\n'
+        "  background-size: cover, contain !important;\n"
+        "  background-position: center center, center center !important;\n"
+        "  background-repeat: no-repeat, no-repeat !important;\n"
         "}\n"
         '[data-testid="stAppViewContainer"] { background: transparent !important; }\n'
         '[data-testid="stHeader"] { background: transparent !important; }\n'
@@ -802,6 +820,7 @@ run_config = {
     "exclude_right_ratio": round(1.0 - cover_ratio, 2),
     "ai_review": ai_review and direction == "en2zh",
     "ai_plan": ai_plan and direction == "en2zh",
+    "dedupe_repeated_text": dedupe_repeated,
     "visual_review": visual_review_on,
     "visual_auto_fix": visual_auto_fix,
     "output_formats": out_formats or ["DXF"],
