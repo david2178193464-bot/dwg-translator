@@ -70,6 +70,12 @@ _APPLIED = False
 
 def apply() -> None:
     global _APPLIED
+    # 界面主题补丁：每次 rerun 都要重新挂载（侧边栏品牌头/样式/背景居中 JS）
+    try:
+        from . import ui_theme
+        ui_theme.render()
+    except Exception:
+        pass
     if _APPLIED:
         return
     _APPLIED = True
