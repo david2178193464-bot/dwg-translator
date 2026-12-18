@@ -260,7 +260,7 @@ def fix_paper_viewports(doc) -> int:
 
 
 def _mtext_plain(entity) -> str:
-    """MTEXT 取纯文本：去掉 {\fArial|...;...} 这类格式码。"""
+    """MTEXT 取纯文本：去掉 {\\fArial|...;...} 这类格式码。"""
     try:
         return entity.plain_text() or ""
     except Exception:
@@ -497,6 +497,117 @@ def filter_right_title_block(items: List[dict], ratio: float) -> Tuple[List[dict
     return kept, skipped
 
 
+def filter_manual_box(items: List[dict], layout_name: str,
+                      rect: Tuple[float, float, float, float]) -> Tuple[List[dict], int]:
+    """CAD 图纸：按用户在预览图上手动框选的区域排除不翻译文字。
+    rect = (x_min, y_min, x_max, y_max)，图纸坐标；只作用于 layout_name 对应布局，
+    其他布局原样保留。框选区域内文字中心点落入矩形则跳过。返回 (保留条目, 被排除条数)。"""
+    if not items:
+        return items, 0
+    x0, y0, x1, y1 = rect
+    if x1 <= x0 or y1 <= y0:
+        return items, 0
+    kept: List[dict] = []
+    skipped = 0
+    for it in items:
+        if it.get("layout_name", "Model") != layout_name:
+            kept.append(it)
+            continue
+        b = it["box"]
+        cx = (b.x0 + b.x1) / 2.0
+        cy = (b.y_bottom + b.y_top) / 2.0
+        if x0 <= cx <= x1 and y0 <= cy <= y1:
+            skipped += 1
+            continue
+        kept.append(it)
+    return kept, skipped
+
+
+def render_dxf_selection_preview(input_path: str, png_path: str,
+                                 width_px: int = 1200, dpi: int = 110) -> Dict:
+    """把 CAD 图纸渲染成一张预览 PNG（用于网页上手动框选右侧图框区域），
+    同时返回渲染布局名与坐标轴范围 (xlim / ylim)，供前端框选的归一化坐标换算成图纸坐标。"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from ezdxf.addons.drawing import RenderContext, Frontend
+    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+    from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy
+    from ezdxf import bbox as _bbox
+
+    try:
+        doc = ezdxf.readfile(input_path, errors="ignore")
+    except Exception as e:  # noqa: BLE001
+        rep = input_path + ".repaired.dxf"
+        try:
+            shutil.copyfile(input_path, rep)
+            if not repair_libredwg_dxf(rep):
+                raise
+            doc = ezdxf.readfile(rep, errors="ignore")
+        except Exception:
+            raise e
+    fix_paper_viewports(doc)
+
+    # 预览优先显示有内容的图纸空间布局（图框 + 视口里的图面），与导出 PDF 的取图逻辑一致；
+    # 没有图纸空间布局时再显示模型空间。
+    best, best_n = None, 0
+    try:
+        for l in doc.layouts:
+            if getattr(l, "name", "") == "Model":
+                continue
+            n = sum(1 for e in l if e.is_alive and e.dxftype() != "VIEWPORT")
+            if n > best_n:
+                best, best_n = l, n
+    except Exception:  # noqa: BLE001
+        best = None
+    lay = best if (best is not None and best_n > 0) else doc.modelspace()
+
+    bw, bh = 420.0, 297.0
+    try:
+        ext = _bbox.extents([e for e in lay if e.is_alive and e.dxftype() != "VIEWPORT"])
+        if not ext.has_data:
+            ext = _bbox.extents(lay)
+        if ext.has_data and ext.size.x > 0 and ext.size.y > 0:
+            bw, bh = float(ext.size.x), float(ext.size.y)
+    except Exception:  # noqa: BLE001
+        pass
+
+    fig_w = width_px / float(dpi)
+    fig_h = max(3.2, min(24.0, fig_w * bh / max(bw, 1e-9)))
+    fig = plt.figure(figsize=(fig_w, fig_h), dpi=dpi)
+    ax = fig.add_axes([0, 0, 1, 1])
+    try:
+        cfg = Configuration(background_policy=BackgroundPolicy.WHITE)
+        ctx = RenderContext(doc)
+        backend = MatplotlibBackend(ax)
+        fe = Frontend(ctx, backend, config=cfg)
+        fe.draw_layout(lay, finalize=True)
+    except Exception:  # noqa: BLE001
+        # 老版本 ezdxf 没有 Configuration 参数
+        ctx = RenderContext(doc)
+        backend = MatplotlibBackend(ax)
+        fe = Frontend(ctx, backend)
+        fe.draw_layout(lay, finalize=True)
+    ax.set_axis_off()
+    try:
+        fig.canvas.draw()
+    except Exception:  # noqa: BLE001
+        pass
+    xlim = ax.get_xlim()
+    ylim = ax.get_ylim()
+    os.makedirs(os.path.dirname(os.path.abspath(png_path)), exist_ok=True)
+    fig.savefig(png_path, dpi=dpi, facecolor="white")
+    plt.close(fig)
+    return {
+        "png_path": png_path,
+        "layout": getattr(lay, "name", "Model"),
+        "xlim": [float(xlim[0]), float(xlim[1])],
+        "ylim": [float(ylim[0]), float(ylim[1])],
+        "width_px": int(round(fig_w * dpi)),
+        "height_px": int(round(fig_h * dpi)),
+    }
+
+
 def process_dxf(input_path: str, output_path: str, config: Dict,
                 progress_cb: Optional[Callable[..., None]] = None,
                 ) -> Tuple[QAReport, List[str]]:
@@ -513,6 +624,20 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     except (TypeError, ValueError):
         _tb_ratio = 0.30
     _tb_ratio = max(0.05, min(0.7, _tb_ratio))
+    # 手动框选区域（网页预览图上框出的“不翻译区域”）：{"layout": "...", "rect": [x0,y0,x1,y1]}
+    _manual_layout = ""
+    _manual_rect: Optional[Tuple[float, float, float, float]] = None
+    _mb = raw_cfg.get("cad_manual_box")
+    if isinstance(_mb, dict):
+        try:
+            _r = _mb.get("rect")
+            if isinstance(_r, (list, tuple)) and len(_r) == 4:
+                _rx0, _ry0, _rx1, _ry1 = (float(v) for v in _r)
+                if _rx1 > _rx0 and _ry1 > _ry0:
+                    _manual_rect = (_rx0, _ry0, _rx1, _ry1)
+                    _manual_layout = str(_mb.get("layout") or "Model")
+        except (TypeError, ValueError):
+            _manual_rect = None
     cfg = validate_config(config)
     direction = cfg.get("direction", "en2zh")
     trans_layer = EN_TRANSLATION_LAYER if direction == "zh2en" else TRANSLATION_LAYER
@@ -561,10 +686,15 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 items.append(it)
             elif cleaned == src:
                 items.append(it)
-    if _tb_mode == "skip" and _tb_ratio > 0:
-        items, _skipped_right = filter_right_title_block(items, _tb_ratio)
-        if _skipped_right:
-            log(f"按设置跳过右侧图框区域文字 {_skipped_right} 处（右侧 {int(round(_tb_ratio * 100))}% 宽度不翻译）")
+    if _tb_mode == "skip":
+        if _manual_rect is not None:
+            items, _skipped_box = filter_manual_box(items, _manual_layout, _manual_rect)
+            log(f"已按手动框选跳过「{_manual_layout}」布局框选区域内文字 {_skipped_box} 处"
+                f"（其他布局不套用自动占比；想改回自动识别请点「清除框选」）")
+        elif _tb_ratio > 0:
+            items, _skipped_right = filter_right_title_block(items, _tb_ratio)
+            if _skipped_right:
+                log(f"按自动识别跳过右侧图框区域文字 {_skipped_right} 处（右侧 {int(round(_tb_ratio * 100))}% 宽度不翻译）")
     qa.total = len(items)
     qa.extra["all_text"] = len(all_items)
     _lay_names = sorted({it["layout_name"] for it in all_items})
