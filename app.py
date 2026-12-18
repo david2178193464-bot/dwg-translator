@@ -260,8 +260,10 @@ DW_DEFAULTS = {
     "concurrency": int(cfg_default["concurrency"]),
     "height_ratio": float(cfg_default["font_height_ratio"]),
     "text_gap": float(cfg_default["text_gap"]),
-    "make_compare": True,
+    "make_compare": False,
     "out_formats": ["DXF"],
+    "cad_title_block": "skip",
+    "cad_right_ratio": 0.30,
     "visual_review": True,
     "visual_auto_fix": True,
     "cover_ratio": 1.0,
@@ -277,11 +279,43 @@ FILE_DEFAULTS = {
     "target_lang": "en",
     "batch_size": 8,
     "concurrency": 4,
-    "make_compare": True,
+    "make_compare": False,
     "glossary_text": "",
 }
 dw_state = _get_state("dw_state", DW_DEFAULTS)
 file_state = _get_state("file_state", FILE_DEFAULTS)
+
+if "dw_uploader_nonce" not in st.session_state:
+    st.session_state["dw_uploader_nonce"] = 0
+if "file_uploader_nonce" not in st.session_state:
+    st.session_state["file_uploader_nonce"] = 0
+DW_UPLOADER_KEY = f"dw_uploader_{st.session_state['dw_uploader_nonce']}"
+FILE_UPLOADER_KEY = f"file_uploader_{st.session_state['file_uploader_nonce']}"
+
+
+def _bump_uploader(nonce_key: str, widget_prefix: str) -> None:
+    """换一个上传框 key，使旧上传列表彻底清空（Streamlit 上传框会保留历史文件）。"""
+    old = int(st.session_state.get(nonce_key, 0))
+    st.session_state[nonce_key] = old + 1
+    try:
+        st.session_state.pop(f"{widget_prefix}_{old}", None)
+    except Exception:
+        pass
+
+
+def _uploaded_names(key: str):
+    try:
+        ups = st.session_state.get(key) or []
+        if not isinstance(ups, (list, tuple)):
+            ups = [ups]
+        return [str(getattr(u, "name", "") or "") for u in ups]
+    except Exception:
+        return []
+
+
+_dw_names_now = _uploaded_names(DW_UPLOADER_KEY)
+_has_cad_now = any(n.lower().endswith((".dxf", ".dwg")) for n in _dw_names_now)
+_has_pdf_now = any(n.lower().endswith(".pdf") for n in _dw_names_now)
 
 # ======================================================================
 # 侧边栏：项目切换 + 公共 API 配置 + 各项目独立配置
@@ -336,7 +370,9 @@ with st.sidebar:
     file_glossary_text = file_state["glossary_text"]
 
     if project == "📐 图纸翻译":
-        with st.expander("📐 图纸翻译配置（点击展开/收起）", expanded=True):
+        cad_tb_mode = dw_state.get("cad_title_block", "skip")
+        cad_right_ratio = float(dw_state.get("cad_right_ratio", 0.30))
+        with st.expander("📐 图纸翻译通用设置（点击展开/收起）", expanded=True):
             direction = st.selectbox(
                 "翻译方向", ["en2zh", "zh2en"], index=0 if dw_state["direction"] == "en2zh" else 1,
                 format_func=lambda x: {"en2zh": "英文 → 中文（图纸汉化）",
@@ -368,9 +404,9 @@ with st.sidebar:
                                      key="dw_hr_w")
             text_gap = st.slider("译文与原文间距", 0.5, 10.0, float(dw_state["text_gap"]), 0.5,
                                  key="dw_gap_w")
-            make_compare = st.checkbox("生成对比预览图", value=bool(dw_state["make_compare"]),
-                                       key="dw_cmp_w",
-                                       help="关闭后不渲染对比图，多文件批量翻译更快")
+            make_compare = st.checkbox("生成原图 vs 译文对比图（渲染较慢，想用再开）",
+                                       value=bool(dw_state["make_compare"]), key="dw_cmp_w",
+                                       help="默认关闭以缩短处理时间；勾选后额外渲染一张对比图")
             out_formats = st.multiselect(
                 "翻译后输出格式（可多选）", ["DXF", "DWG", "PDF"],
                 default=dw_state["out_formats"],
@@ -385,11 +421,38 @@ with st.sidebar:
             st.markdown("**👁 视觉审核小 Agent**")
             visual_review_on = st.checkbox("翻译完自动视觉审核（打分 + 问题清单 + 标注图）",
                                            value=bool(dw_state["visual_review"]), key="dw_vr_w")
-            visual_auto_fix = st.checkbox("发现问题自动微调修复（重叠缩字/挪位、越界回拉）并复核",
+            visual_auto_fix = st.checkbox("发现问题自动微调修复（仅重叠/越界，几何检测确认才修）",
                                           value=bool(dw_state["visual_auto_fix"]), key="dw_vf_w",
                                           disabled=not visual_review_on)
+            st.caption("审核不调用本机 CAD：用内置渲染器生成预览图 + DXF 几何检测 + 视觉模型，只看译文版面。"
+                       "预览字体与 CAD 可能有差异，CAD 里显示是否正常以 CAD 软件为准。")
 
-            with st.expander("PDF 识别区域 / OCR", expanded=False):
+        # CAD（DXF/DWG）专用设置：上传 CAD 才显示
+        if _has_cad_now:
+            with st.expander("📐 CAD 图纸专用设置（DXF / DWG）", expanded=True):
+                cad_tb_mode = st.radio(
+                    "右侧图框 / 标题栏 / 说明区",
+                    ["skip", "translate"],
+                    index=0 if dw_state.get("cad_title_block", "skip") == "skip" else 1,
+                    format_func=lambda x: {
+                        "skip": "不翻译右侧图框（只翻左侧图面）",
+                        "translate": "翻译右侧图框（整张图都翻）",
+                    }[x],
+                    key="dw_tb_mode_w",
+                    help="设计说明、Logo、版权声明、图签栏通常都在右侧图框里；不翻译时保持原样",
+                )
+                cad_right_ratio = st.slider(
+                    "右侧图框宽度占比", 0.10, 0.60,
+                    float(dw_state.get("cad_right_ratio", 0.30)), 0.05,
+                    key="dw_tb_ratio_w", disabled=(cad_tb_mode != "skip"),
+                    help="从图纸最右边界往左算的宽度比例；例如图框占右侧 40% 就调到 0.40",
+                )
+        elif not _has_pdf_now:
+            st.info("上传图纸后，这里会自动出现对应类型的专用设置：CAD（DXF/DWG）只显示 CAD 设置，PDF 只显示 PDF 设置，不混用。")
+
+        # PDF 专用设置：上传 PDF 才显示
+        if _has_pdf_now:
+            with st.expander("📄 PDF 图纸专用设置", expanded=True):
                 cover_ratio = st.slider(
                     "识别宽度范围（1 = 整页，0.95 = 左侧 95%，依次往下）", 0.40, 1.0,
                     float(dw_state["cover_ratio"]), 0.05,
@@ -413,64 +476,65 @@ with st.sidebar:
                 if direction == "zh2en":
                     st.caption("中译英方向不启用 AI 整图规划/复核，按中文文字特征自动筛选待翻条目")
 
-            with st.expander("DXF 图层过滤（不翻译的图层）", expanded=False):
-                skip_text = st.text_area("每行一个图层名", height=110,
-                                         value=dw_state["skip_text"], key="dw_skip_w")
+        with st.expander("DXF 图层过滤（不翻译的图层）", expanded=False):
+            skip_text = st.text_area("每行一个图层名", height=110,
+                                     value=dw_state["skip_text"], key="dw_skip_w")
 
-            with st.expander("术语表（可选）", expanded=False):
-                glossary_text = st.text_area(
-                    "每行：原文=译文（英译中填 英文=中文；中译英填 中文=英文，或仍填 英文=中文会自动反转）",
-                    height=130, value=dw_state["glossary_text"], key="dw_gl_w",
-                )
+        with st.expander("术语表（可选）", expanded=False):
+            glossary_text = st.text_area(
+                "每行：原文=译文（英译中填 英文=中文；中译英填 中文=英文，或仍填 英文=中文会自动反转）",
+                height=130, value=dw_state["glossary_text"], key="dw_gl_w",
+            )
 
-            # 术语词典可视化（仅绘图项目展开，不占文件翻译空间）
-            try:
-                _manual = {}
-                for _ln in (glossary_text or "").splitlines():
-                    if "=" in _ln:
-                        _k, _v = _ln.split("=", 1)
-                        if _k.strip():
-                            _manual[_k.strip()] = _v.strip()
-                _all_gl = dict(shared_gloss or {})
-                _all_gl.update(auto_gloss or {})
-                _all_gl.update(_manual)
-                with st.expander(f"📖 术语词典：共 {len(_all_gl)} 条（搜索 / 翻页）", expanded=False):
-                    _q = st.text_input("搜索术语", key="gloss_search", placeholder="如 JOINT / 施工缝")
-                    _items = sorted(_all_gl.items())
-                    if _q.strip():
-                        _qq = _q.strip().lower()
-                        _items = [(k, v) for k, v in _items if _qq in k.lower() or _qq in v.lower()]
-                    _per = 10
-                    _total_p = max(1, (len(_items) + _per - 1) // _per)
-                    _page = int(st.session_state.get("gloss_page", 0))
-                    _page = max(0, min(_page, _total_p - 1))
-                    _b1, _b2, _b3 = st.columns([1, 2, 1])
-                    if _b1.button("◀ 上一页", key="gloss_prev", disabled=_page <= 0):
-                        st.session_state["gloss_page"] = _page - 1
-                    _b2.markdown(
-                        f"<div style='text-align:center;padding-top:0.4rem'>第 {_page + 1} / {_total_p} 页"
-                        f"（{len(_items)} 条）</div>", unsafe_allow_html=True)
-                    if _b3.button("下一页 ▶", key="gloss_next", disabled=_page >= _total_p - 1):
-                        st.session_state["gloss_page"] = _page + 1
-                    _chunk = _items[_page * _per:(_page + 1) * _per]
-                    if _chunk:
-                        st.markdown("\n".join(f"- **{k}** → {v}" for k, v in _chunk))
-                    else:
-                        st.write("没有匹配的术语")
-            except Exception:
-                pass
+        # 术语词典可视化（仅绘图项目展开，不占文件翻译空间）
+        try:
+            _manual = {}
+            for _ln in (glossary_text or "").splitlines():
+                if "=" in _ln:
+                    _k, _v = _ln.split("=", 1)
+                    if _k.strip():
+                        _manual[_k.strip()] = _v.strip()
+            _all_gl = dict(shared_gloss or {})
+            _all_gl.update(auto_gloss or {})
+            _all_gl.update(_manual)
+            with st.expander(f"📖 术语词典：共 {len(_all_gl)} 条（搜索 / 翻页）", expanded=False):
+                _q = st.text_input("搜索术语", key="gloss_search", placeholder="如 JOINT / 施工缝")
+                _items = sorted(_all_gl.items())
+                if _q.strip():
+                    _qq = _q.strip().lower()
+                    _items = [(k, v) for k, v in _items if _qq in k.lower() or _qq in v.lower()]
+                _per = 10
+                _total_p = max(1, (len(_items) + _per - 1) // _per)
+                _page = int(st.session_state.get("gloss_page", 0))
+                _page = max(0, min(_page, _total_p - 1))
+                _b1, _b2, _b3 = st.columns([1, 2, 1])
+                if _b1.button("◀ 上一页", key="gloss_prev", disabled=_page <= 0):
+                    st.session_state["gloss_page"] = _page - 1
+                _b2.markdown(
+                    f"<div style='text-align:center;padding-top:0.4rem'>第 {_page + 1} / {_total_p} 页"
+                    f"（{len(_items)} 条）</div>", unsafe_allow_html=True)
+                if _b3.button("下一页 ▶", key="gloss_next", disabled=_page >= _total_p - 1):
+                    st.session_state["gloss_page"] = _page + 1
+                _chunk = _items[_page * _per:(_page + 1) * _per]
+                if _chunk:
+                    st.markdown("\n".join(f"- **{k}** → {v}" for k, v in _chunk))
+                else:
+                    st.write("没有匹配的术语")
+        except Exception:
+            pass
 
-            # 保存状态（供切换项目后恢复）
-            dw_state.update({
-                "direction": direction, "profession": profession, "mode": mode,
-                "batch_size": batch_size, "concurrency": concurrency,
-                "height_ratio": height_ratio, "text_gap": text_gap,
-                "make_compare": make_compare, "out_formats": out_formats,
-                "visual_review": visual_review_on, "visual_auto_fix": visual_auto_fix,
-                "cover_ratio": cover_ratio, "title_block_only": title_block_only,
-                "ocr_mode": ocr_mode, "ai_review": ai_review, "ai_plan": ai_plan,
-                "skip_text": skip_text, "glossary_text": glossary_text,
-            })
+        # 保存状态（供切换项目后恢复）
+        dw_state.update({
+            "direction": direction, "profession": profession, "mode": mode,
+            "batch_size": batch_size, "concurrency": concurrency,
+            "height_ratio": height_ratio, "text_gap": text_gap,
+            "make_compare": make_compare, "out_formats": out_formats,
+            "visual_review": visual_review_on, "visual_auto_fix": visual_auto_fix,
+            "cover_ratio": cover_ratio, "title_block_only": title_block_only,
+            "ocr_mode": ocr_mode, "ai_review": ai_review, "ai_plan": ai_plan,
+            "skip_text": skip_text, "glossary_text": glossary_text,
+            "cad_title_block": cad_tb_mode, "cad_right_ratio": cad_right_ratio,
+        })
     else:
         with st.expander("📄 文件翻译配置（点击展开/收起）", expanded=True):
             target_lang = st.selectbox(
@@ -482,7 +546,7 @@ with st.sidebar:
                                    key="file_batch_w")
             file_conc = st.slider("同时并发批次数", 1, 8, int(file_state["concurrency"]),
                                   key="file_conc_w")
-            file_make_compare = st.checkbox("生成前后对比预览（PDF / 图片）",
+            file_make_compare = st.checkbox("生成前后对比预览（PDF / 图片，渲染较慢，想用再开）",
                                             value=bool(file_state["make_compare"]), key="file_cmp_w")
             file_glossary_text = st.text_area(
                 "术语表（可选，每行：原文=译文）", height=110,
@@ -523,6 +587,8 @@ run_config = {
     "direction": direction,
     "domain": "drawing",
     "translate_mode": mode,
+    "cad_title_block": cad_tb_mode,
+    "cad_right_ratio": cad_right_ratio,
     "max_texts_per_request": batch_size,
     "concurrency": concurrency,
     "font_height_ratio": height_ratio,
@@ -887,7 +953,7 @@ with tab_run:
         st.subheader("选择图纸")
         uploaded = st.file_uploader(
             "上传图纸文件（PDF / DXF / DWG，可一次选多个，也可直接拖到页面任意位置）",
-            type=["pdf", "dxf", "dwg"], accept_multiple_files=True, key="dw_uploader",
+            type=["pdf", "dxf", "dwg"], accept_multiple_files=True, key=DW_UPLOADER_KEY,
         )
         queue = []
         folder_path = ""
@@ -900,6 +966,9 @@ with tab_run:
                     with open(p, "wb") as f:
                         f.write(data)
                 queue.append({"name": safe_name, "path": p})
+            if st.button("🗑 清空已选文件", key="dw_clear_btn"):
+                _bump_uploader("dw_uploader_nonce", "dw_uploader")
+                st.rerun()
         elif IS_LOCAL_PC:
             folder_path = st.text_input("或者读取本机文件夹", DEFAULT_FOLDER)
             if os.path.isdir(folder_path):
@@ -965,6 +1034,11 @@ with tab_run:
         # ---------- 图纸结果展示 ----------
         job = st.session_state.get("job")
         if job:
+            # 翻译结束后自动清空上传框，方便直接上传下一批新文件
+            if job.get("done") and not job.get("uploader_cleared"):
+                job["uploader_cleared"] = True
+                _bump_uploader("dw_uploader_nonce", "dw_uploader")
+                st.rerun()
             if job.get("error"):
                 st.error(job["error"])
             if job.get("stopped"):
@@ -1007,6 +1081,9 @@ with tab_run:
                 rv = res.get("review")
                 if rv:
                     st.markdown("### 👁 视觉审核小 Agent")
+                    st.caption("说明：不调用本机 CAD。审核流程 = 程序内置渲染器生成预览图 + DXF 几何检测（重叠/越界/真乱码）+ 视觉模型看版面；"
+                               "预览用程序字体，和 AutoCAD 字体显示可能有差异，CAD 里显示正常就说明翻译没问题。"
+                               "自动微调只修几何检测确认的译文重叠/越界，不会因为预览字体外观去改译文。")
                     rc1, rc2, rc3 = st.columns(3)
                     if rv.get("score") is not None:
                         rc1.metric("版面评分", f"{rv['score']} / 100")
@@ -1102,7 +1179,7 @@ with tab_run:
         uploaded_files = st.file_uploader(
             "上传 Word / Excel / PDF / 图片（可一次选多个，也可直接拖到页面任意位置）",
             type=["docx", "xlsx", "pdf", "png", "jpg", "jpeg", "webp", "bmp"],
-            accept_multiple_files=True, key="file_uploader",
+            accept_multiple_files=True, key=FILE_UPLOADER_KEY,
         )
         fqueue = []
         if uploaded_files:
@@ -1115,6 +1192,9 @@ with tab_run:
                     with open(p, "wb") as f:
                         f.write(data)
                 fqueue.append({"name": safe_name, "path": p})
+            if st.button("🗑 清空已选文件", key="file_clear_btn"):
+                _bump_uploader("file_uploader_nonce", "file_uploader")
+                st.rerun()
         else:
             st.info("请先上传文件（.docx / .xlsx / .pdf / 图片），上传后点「开始翻译文件」")
 
@@ -1146,6 +1226,10 @@ with tab_run:
 
         fjob = st.session_state.get("file_job")
         if fjob:
+            if fjob.get("done") and not fjob.get("uploader_cleared"):
+                fjob["uploader_cleared"] = True
+                _bump_uploader("file_uploader_nonce", "file_uploader")
+                st.rerun()
             if fjob.get("error"):
                 st.error(fjob["error"])
             if fjob.get("stopped"):
