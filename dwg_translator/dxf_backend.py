@@ -660,6 +660,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     except (TypeError, ValueError):
         _tb_ratio = 0.30
     _tb_ratio = max(0.05, min(0.7, _tb_ratio))
+    _dedupe_rep = bool(raw_cfg.get("dedupe_repeated_text", True))
     # 手动框选区域（网页预览图上框出的“不翻译区域”）：支持一个或多个矩形
     # {"layout": "...", "rects": [[x0,y0,x1,y1], ...], "rect": [x0,y0,x1,y1]}（rect 为旧版兼容）
     _manual_layout = ""
@@ -742,6 +743,22 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             items, _skipped_right = filter_right_title_block(items, _tb_ratio)
             if _skipped_right:
                 log(f"按自动识别跳过右侧图框区域文字 {_skipped_right} 处（右侧 {int(round(_tb_ratio * 100))}% 宽度不翻译）")
+    # 相同原文只翻译/落图一次（同一布局内重复的相同标注只保留第一处）
+    if _dedupe_rep and items:
+        _seen_rep = set()
+        _uniq_items = []
+        _dup_n = 0
+        for it in items:
+            _rep_key = (it.get("layout_name", ""),
+                        " ".join(str(it.get("tr_text") or it["text"]).split()).strip().upper())
+            if _rep_key[1] and _rep_key in _seen_rep:
+                _dup_n += 1
+                continue
+            _seen_rep.add(_rep_key)
+            _uniq_items.append(it)
+        items = _uniq_items
+        if _dup_n:
+            log(f"相同原文只翻译一次：跳过重复文字 {_dup_n} 处（每处保留首次出现）")
     qa.total = len(items)
     qa.extra["all_text"] = len(all_items)
     _lay_names = sorted({it["layout_name"] for it in all_items})
