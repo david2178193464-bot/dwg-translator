@@ -15,7 +15,7 @@ from .core import (
     Box, QAReport, TranslationMemory, estimate_width, find_slot,
     fit_font_size, shrink_step, should_translate, split_batches,
     translate_batches_parallel, translate_batch, validate_config, resolve_font_path,
-    strip_drawing_codes,
+    resolve_latin_font_path, strip_drawing_codes,
 )
 
 OCR_MIN_WORDS = 8       # 文字层少于这么多词就认为没有可用文字层，走 OCR
@@ -48,6 +48,43 @@ def _make_block(words: List[dict]) -> dict:
         "y_bottom": y_bottom, "y_top": y_top,
         "height": max(1.0, y_top - y_bottom),
     }
+
+
+def _filter_manual_boxes(blocks: List[dict], page_w: float, page_h: float,
+                         boxes) -> Tuple[List[dict], int]:
+    """PDF 图纸：按用户在预览图（第一页）上手动框选的一个或多个归一化矩形（0~1，左上为原点）
+    跳过不翻译文字；同一份 PDF 的每一页按相同归一化位置应用。"""
+    if not blocks or not boxes:
+        return blocks, 0
+    rects: List[Tuple[float, float, float, float]] = []
+    for r in boxes:
+        if not isinstance(r, dict):
+            continue
+        try:
+            x0 = max(0.0, min(1.0, float(r.get("x0"))))
+            y0 = max(0.0, min(1.0, float(r.get("y0"))))
+            x1 = max(0.0, min(1.0, float(r.get("x1"))))
+            y1 = max(0.0, min(1.0, float(r.get("y1"))))
+        except (TypeError, ValueError):
+            continue
+        if x1 > x0 and y1 > y0:
+            rects.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+    if not rects:
+        return blocks, 0
+    kept: List[dict] = []
+    skipped = 0
+    pw = max(float(page_w), 1e-9)
+    ph = max(float(page_h), 1e-9)
+    for b in blocks:
+        cx = (b["x0"] + b["x1"]) / 2.0
+        cy = (b["y_bottom"] + b["y_top"]) / 2.0
+        nx = cx / pw
+        ny = 1.0 - cy / ph   # 块坐标 y 自下而上；归一化坐标 y 自上而下
+        if any(x0 <= nx <= x1 and y0 <= ny <= y1 for x0, y0, x1, y1 in rects):
+            skipped += 1
+            continue
+        kept.append(b)
+    return kept, skipped
 
 
 def _group_rows(words: List[dict], gap_factor: float = 1.8) -> List[dict]:
@@ -160,7 +197,7 @@ def _ocr_blocks(page, page_h: float, dpi: int = OCR_DPI,
     return blocks
 
 
-def _clean_blocks(blocks: List[dict]) -> List[dict]:
+def _clean_blocks(blocks: List[dict], direction: str = "en2zh") -> List[dict]:
     """去掉块里的图纸编号（只翻译描述文字），并过滤纯编号/纯代号块。"""
     out: List[dict] = []
     for b in blocks:
@@ -171,7 +208,7 @@ def _clean_blocks(blocks: List[dict]) -> List[dict]:
                 continue  # 整块就是图纸编号（如 RUM-xx-... SH05）：不翻译
             b = dict(b)
             b["text"] = cleaned
-        if should_translate(b["text"]):
+        if should_translate(b["text"], direction):
             out.append(b)
     return out
 
@@ -201,7 +238,7 @@ def _dedupe_blocks(blocks: List[dict]) -> List[dict]:
 _NOTE_START_RE = re.compile(r"^\s*(?:\d+\s*[.)、]|[-•*]\s+)")
 
 
-def _merge_multiline_blocks(blocks: List[dict]) -> List[dict]:
+def _merge_multiline_blocks(blocks: List[dict], direction: str = "en2zh") -> List[dict]:
     """
     把同一段标注的多行文字合并成一块，整句送翻译。
     避免 "CONSTRUCTION / JOINT" 被拆成 "施工" "接缝" 这类按行翻错的问题。
@@ -318,7 +355,7 @@ def _merge_multiline_blocks(blocks: List[dict]) -> List[dict]:
 
     out: List[dict] = []
     for m in merged:
-        if len(m["parts"]) > 1 and not should_translate(m["text"]):
+        if len(m["parts"]) > 1 and not should_translate(m["text"], direction):
             out.extend(dict(p) for p in m["parts"])
         else:
             out.append(m)
@@ -363,12 +400,38 @@ def _split_translation(zh: str, parts: List[dict]) -> List[str]:
 def _write_text(page, page_h: float, x: float, baseline: float, text: str, fs: float,
                 font_ok: bool, font_path: str, cfg: Dict) -> None:
     kw = dict(fontsize=fs, color=tuple(cfg["text_color"]))
+    latin = cfg.get("direction", "en2zh") == "zh2en"
     if font_ok:
         page.insert_text(fitz.Point(x, page_h - baseline), text,
                          fontname="cnfont", fontfile=font_path, **kw)
     else:
         page.insert_text(fitz.Point(x, page_h - baseline), text,
-                         fontname="china-s", **kw)
+                         fontname="helv" if latin else "china-s", **kw)
+
+
+def _wrap_text(text: str, max_w: float, fs: float, direction: str = "en2zh") -> List[str]:
+    """按宽度折行：中文逐字符折；英文按单词折（单词超宽再按字符折）。"""
+    if direction == "zh2en":
+        lines: List[str] = []
+        for para in (text or "").split("\n"):
+            cur = ""
+            for word in para.split():
+                cand = (cur + " " + word).strip()
+                if not cur or estimate_width(cand, fs) <= max_w:
+                    cur = cand
+                else:
+                    lines.append(cur)
+                    cur = word
+                while estimate_width(cur, fs) > max_w and len(cur) > 1:
+                    cut = len(cur)
+                    while cut > 1 and estimate_width(cur[:cut], fs) > max_w:
+                        cut -= 1
+                    lines.append(cur[:cut])
+                    cur = cur[cut:]
+            if cur or not lines:
+                lines.append(cur)
+        return lines
+    return _wrap_cjk(text, max_w, fs)
 
 
 def _wrap_cjk(text: str, max_w: float, fs: float) -> List[str]:
@@ -399,7 +462,7 @@ def _write_replace(page, page_h: float, src_box: Box, text: str, base_fs: float,
     fs = base_fs
     hard_min = min_fs
     while True:
-        lines = _wrap_cjk(text, bw, fs)
+        lines = _wrap_text(text, bw, fs, cfg.get("direction", "en2zh"))
         max_lines = max(1, int((bh + fs * 0.2) // (fs * 1.05)))
         fits = len(lines) <= max_lines
         if fits or fs <= hard_min + 1e-9:
@@ -459,17 +522,21 @@ def _ai_plan_page(page, blocks: List[dict], cfg: Dict, log) -> List[dict]:
             cx = (b["x0"] + b["x1"]) / 2 / page_w * 100
             cy = (b["y_top"] + b["y_bottom"]) / 2 / page_h * 100  # 0%=底部，100%=顶部
             lines.append(f"{i}. [x={cx:.0f}%, y={cy:.0f}%] {b['text'][:110]}")
+        if cfg.get("direction", "en2zh") == "zh2en":
+            dir_note = ("这是中文工程图纸（缩略图+文字清单），要翻译成英文。图签/标题栏里：\n"
+                        "   · 必须翻译：图名（如 平面图/剖面图/立面图/详图）、设计阶段、图纸类型；\n"
+                        "   · 跳过：公司名/项目名称/签名/校审人/日期/比例/合同号/图号/图幅/版次/纯代号数字。\n")
+        else:
+            dir_note = ("这是英文工程图纸（缩略图+文字清单），要翻译成中文。图签/标题栏里：\n"
+                        "   · 图名（TITLE / DESCRIPTION）、设计阶段、图纸类型必须翻译；\n"
+                        "   · 公司名/项目名称/签名/日期/比例/合同号/图号/图幅/版次/纯代号跳过。\n")
         prompt = (
             "这是工程图纸整页缩略图和识别出的文字清单（格式：编号. [x%,y%] 文字；x 0→100% 从左到右，y 0→100% 从下到上）。"
             "请作为图纸翻译项目经理判断「哪些不翻译」，其余默认全部翻译。\n"
+            + dir_note +
             "只有以下情况才列入 skip：\n"
             "1) 图签/标题栏里的固定字段：公司名/机构名/品牌名、项目名称、签名/设计/校核/批准人、日期/比例/合同号/"
             "图号/图幅/修订记录、状态栏等；\n"
-            "   但图签里以下三项必须翻译、不能跳过：\n"
-            "   · 图名（标题栏 DESCRIPTION / TITLE / DRAWING TITLE 对应的内容，如 SECTIONS→剖面图、PLANS→平面图、"
-            "ELEVATIONS→立面图）；\n"
-            "   · 设计阶段（如 ISSUED FOR CONSTRUCTION→施工图阶段）；\n"
-            "   · 图纸类型（如 DESIGN DRAWING→设计图纸、SHOP DRAWING→施工详图）；\n"
             "2) 纯图纸编号/图幅号、纯代号/材质牌号/规格尺寸数字。\n"
             "特别注意：施工说明、设计说明、技术要求（含 GENERAL NOTES 整段）、材料表/管口表表头及内容、"
             "设备/管道/阀门标注、节点详图引出标注、图例/目录描述等都必须翻译，不要因为文字多、字小或看起来次要就跳过；"
@@ -693,7 +760,8 @@ def _place_and_write(page, page_h: float, blocks: List[dict], translations: List
         for p in (b.get("parts") or [b]):
             obstacles.append(Box(p["x0"], p["y_bottom"], p["x1"], p["y_top"]))
     placed: List[Box] = []
-    font_path = resolve_font_path(cfg.get("font_path", ""))
+    font_path = (resolve_latin_font_path(cfg.get("font_path", ""))
+                 if cfg.get("direction") == "zh2en" else resolve_font_path(cfg.get("font_path", "")))
     font_ok = bool(font_path) and os.path.isfile(font_path)
 
     # 字号拉齐：同一页以中位字高为基准统一字号（避免大的大、小的小）；
@@ -953,6 +1021,12 @@ def _save_missed_images(page, page_h: float, missed: List[dict], output_path: st
 def process_pdf(input_path: str, output_path: str, config: Dict,
                 progress_cb: Optional[Callable[..., None]] = None,
                 ) -> Tuple[QAReport, List[str]]:
+    raw_cfg = config if isinstance(config, dict) else {}
+    _pdf_manual_boxes = raw_cfg.get("pdf_manual_boxes") or []
+    if isinstance(_pdf_manual_boxes, dict):
+        _pdf_manual_boxes = _pdf_manual_boxes.get("norm") or _pdf_manual_boxes.get("boxes") or []
+    if not isinstance(_pdf_manual_boxes, (list, tuple)):
+        _pdf_manual_boxes = []
     cfg = validate_config(config)
     logs: List[str] = []
     qa = QAReport()
@@ -965,7 +1039,8 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
             except TypeError:
                 progress_cb(msg)
 
-    memory = TranslationMemory(cfg.get("cache_path", ""), cfg["glossary"])
+    memory = TranslationMemory(cfg.get("cache_path", ""), cfg["glossary"],
+                               cfg.get("direction", "en2zh"))
     doc = fitz.open(input_path)
     n_pages = max(1, len(doc))
 
@@ -1016,12 +1091,18 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
 
             blocks = _dedupe_blocks(blocks)
             raw_n = len(blocks)
-            blocks = _merge_multiline_blocks(blocks)
+            blocks = _merge_multiline_blocks(blocks, cfg.get("direction", "en2zh"))
             before_code = len(blocks)
-            blocks = _clean_blocks(blocks)
+            blocks = _clean_blocks(blocks, cfg.get("direction", "en2zh"))
             if raw_n != len(blocks):
                 log(f"第 {pno + 1} 页：{raw_n} 行文字去重/归并/剔除图号后 {len(blocks)} 条"
                     f"（整句翻译，避免按行拆错）")
+
+            # 手动框选不翻译区域（归一化坐标，应用到每一页的相同位置）
+            if _pdf_manual_boxes:
+                blocks, _skip_mb = _filter_manual_boxes(blocks, page_w, page_h, _pdf_manual_boxes)
+                if _skip_mb or pno == 0:
+                    log(f"第 {pno + 1} 页：已按手动框选（{len(_pdf_manual_boxes)} 个区域）跳过文字 {_skip_mb} 条")
 
             # AI 整图规划：先看整页缩略图决定哪些需要翻译（图签只留图名等）
             if cfg.get("ai_plan", True) and blocks:
@@ -1086,7 +1167,7 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
             log(f"已落图 {qa.placed} 处，无空位 {qa.no_slot} 处", 0.99)
         except Exception as e:  # noqa: BLE001
             log(f"保存失败：{e}")
-            qa.add_problem(f"保存失败：{e}")
+            qa.add_problem(f"保存失败: {e}")
     finally:
         doc.close()
 
