@@ -5,7 +5,7 @@
 1. 把译文（DXF 先导出 PDF）渲染成页面图片；
 2. 本地几何检查：译文重叠、压线/超出边界、乱码问号、字号过小；
 3. 视觉大模型审核整页美观度：重叠/遮挡/溢出/乱码/字号/对比度/错位，给出评分、问题清单和修改建议；
-4. 自动微调修复（DXF）：碰撞的译文缩小/挪位、超界回拉，修完重渲染复核，分数取较高者；
+4. 自动微调修复（DXF）：只修几何检测确认的碰撞/越界，修完重渲染复核；
 5. 生成标注问题框的预览图，供页面展示。
 """
 
@@ -104,7 +104,7 @@ def _detect_dxf_issues(dxf_path: str) -> List[dict]:
 
     for name, items in by_layout.items():
         trans_for_layout = [(name, e, box, text) for e, box, text in items]
-        # 乱码检测
+        # 乱码检测（按 DXF 实际文字内容，不受预览字体影响）
         for e, box, text in items:
             if re.search(r"\?{3,}", text or ""):
                 issues.append({"severity": "high", "type": "garbled", "location": f"{name} 布局",
@@ -293,6 +293,9 @@ def _vision_review_page(png_path: str, cfg: Dict, direction: str = "en2zh",
             "3) 译文超出图框/跑到空白区或飞到远处；4) 乱码、问号、字体缺字；"
             "5) 字号过大/过小、比例不协调；6) 颜色与底色对比度不足看不清；7) 明显位置错位或漏译重要标注。\n"
             "注意：双语模式下红色译文紧贴原英文是正常的，只要不遮挡关键内容即可；不要因为译文颜色不是黑色就扣分。\n"
+            "重要：预览图是程序用内置渲染器转出来的，不是 AutoCAD 截图；渲染字体和 CAD 字体可能不同，"
+            "预览里出现方框/缺字/位置偏移不代表 CAD 源文件真的乱码或错位。只有图片里能明确看到问号串 ??? 才报 garbled，"
+            "字体外观差异请用 low 级别提示或忽略，不要报 high。\n"
             "请给出严格 JSON（不要 markdown 代码块以外解释）：\n"
             '{"score": 0-100 整数, "summary": "一句话总评", "issues": ['
             '{"severity": "high|medium|low", "type": "overlap|occluded|overflow|garbled|font_size|contrast|misaligned|missing|other", '
@@ -484,10 +487,12 @@ def run_visual_review(source_path: str, rendered_path: str, cfg_dict: Dict,
     result["score"] = score
     result["summary"] = summary or ("版面检查基本正常" if not all_issues else "发现若干版面问题，建议查看清单")
 
-    # 4) 自动微调修复（DXF）
+    # 4) 自动微调修复（DXF）——只对本地几何检测确认的重叠/越界动手，
+    #    避免预览渲染字体差异（非 CAD 打开效果）误触发缩小/挪位，破坏本来正确的排版。
     auto_fix = cfg.get("visual_auto_fix", True)
-    if auto_fix and is_dxf and any(it.get("type") in ("overlap", "overflow", "misaligned", "font_size", "occluded")
-                                   for it in all_issues):
+    geom_fixable = any(it.get("source") == "geometry" and it.get("type") in ("overlap", "overflow")
+                       for it in all_issues)
+    if auto_fix and is_dxf and geom_fixable:
         log("正在自动微调译文（缩小重叠、回拉越界）…", 0.55)
         backup = os.path.join(work_dir, "before_fix.dxf")
         fixed_n, fix_logs = _auto_fix_dxf(source_path, backup_path=backup)
