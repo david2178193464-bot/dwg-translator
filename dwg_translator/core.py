@@ -79,6 +79,8 @@ DEFAULT_CONFIG: Dict = {
         "BORDER", "HATCH", "FRAME", "TABLE", "REVISION",
     },
     "translate_mode": "right",  # replace / above / right
+    "direction": "en2zh",       # en2zh 英译中 / zh2en 中译英
+    "domain": "drawing",        # drawing 工程图纸 / document 通用文档
     "include_block_text": True,
     "avoid_lines": True,
     # PDF
@@ -92,6 +94,8 @@ DEFAULT_CONFIG: Dict = {
     "use_ocr_fallback": True,
     "ai_review": True,            # 翻译完 AI 复核修补未通过质检的条目
     "ai_plan": True,              # 翻译前先让 AI 看整张图，规划哪些该翻、哪些跳过
+    "visual_review": True,        # 翻译完视觉审核小 Agent：检查版面美观并打分
+    "visual_auto_fix": True,      # 视觉审核发现问题时自动微调（缩小/挪开重叠、回拉越界）
     "price_input_per_m": 3.2,     # 接入点模型单价：输入 元/百万 tokens（可自行修改）
     "price_output_per_m": 16.0,   # 接入点模型单价：输出 元/百万 tokens
 }
@@ -111,6 +115,23 @@ _SYSTEM_FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 ]
+
+
+_LATIN_SYSTEM_FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\arial.ttf",
+    r"C:\Windows\Fonts\calibri.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+]
+
+
+def resolve_latin_font_path(preferred: str = "") -> str:
+    """英文译文字体：优先 Arial / DejaVuSans，找不到时退回 CJK 字体（也含拉丁字形）。"""
+    for p in [preferred, *_LATIN_SYSTEM_FONT_CANDIDATES]:
+        if p and os.path.isfile(p):
+            return p
+    return resolve_font_path("")
 
 
 def resolve_font_path(preferred: str = "") -> str:
@@ -156,6 +177,14 @@ def validate_config(config: Dict) -> Dict:
 
     if cfg["translate_mode"] not in {"replace", "above", "right"}:
         cfg["translate_mode"] = "right"
+    if cfg.get("direction") not in {"en2zh", "zh2en"}:
+        cfg["direction"] = "en2zh"
+    if cfg.get("domain") not in {"drawing", "document"}:
+        cfg["domain"] = "drawing"
+    if "visual_review" not in cfg:
+        cfg["visual_review"] = DEFAULT_CONFIG["visual_review"]
+    if "visual_auto_fix" not in cfg:
+        cfg["visual_auto_fix"] = DEFAULT_CONFIG["visual_auto_fix"]
     if cfg.get("ocr_mode") not in {"auto", "force", "off"}:
         cfg["ocr_mode"] = "auto"
     if not cfg.get("use_ocr_fallback", True) and cfg.get("ocr_mode") == "auto":
@@ -218,8 +247,31 @@ def strip_drawing_codes(text: str) -> str:
     return s
 
 
-def should_translate(text: str) -> bool:
+_TITLE_FIELD_ZH_RE = re.compile(
+    r"^(?:设计|校对|审核|批准|审定|日期|比例|图号|图幅|版次|版本|项目名称|工程名称|"
+    r"建设单位|设计单位|施工单位|公司|签名|专业|阶段|图名|共\s*\d+\s*页|第\s*\d+\s*页)$")
+
+
+def _should_translate_zh(text: str) -> bool:
+    """中译英：只翻译含汉字的描述文字；纯数字/代号/图号/图签固定字段跳过。"""
+    s = clean_dxf_text(text)
+    if not s:
+        return False
+    t = strip_drawing_codes(s)
+    if not t or not re.search(r"[\u4e00-\u9fff]", t):
+        return False
+    if _TITLE_FIELD_ZH_RE.match(t.strip()):
+        return False
+    # 去掉汉字后只剩数字/符号/单位（如 "DN100"、"2024年"）→ 不翻译
+    if not re.sub(r"[\d\s.,×xXΦφØø°º%/\\\-—+()\[\]{}:;：，。、]|DN|PN|mm|m|kW|kV|V|Hz", "", t):
+        return False
+    return True
+
+
+def should_translate(text: str, direction: str = "en2zh") -> bool:
     """判断一条文字是否需要翻译。纯数字/代号/图号/图签字段跳过。"""
+    if direction == "zh2en":
+        return _should_translate_zh(text)
     text = clean_dxf_text(text)
     if not text:
         return False
@@ -348,14 +400,34 @@ def extra_numbers(zh: str, src: str) -> List[str]:
 # ----------------------------------------------------------------------
 # 术语记忆库（JSON 落盘：同一短语全项目译法统一，重跑零成本）
 # ----------------------------------------------------------------------
+def glossary_for_direction(glossary: Optional[Dict], direction: str = "en2zh") -> Dict[str, str]:
+    """术语表方向归一：en2zh 按英文=中文；zh2en 自动反转为 中文=英文（兼容用户仍按英文=中文填写）。"""
+    out: Dict[str, str] = {}
+    if not isinstance(glossary, dict):
+        return out
+    for k, v in glossary.items():
+        k, v = str(k).strip(), str(v).strip()
+        if not k or not v:
+            continue
+        if direction == "zh2en":
+            k_has_cn = bool(re.search(r"[\u4e00-\u9fff]", k))
+            v_has_cn = bool(re.search(r"[\u4e00-\u9fff]", v))
+            if not k_has_cn and v_has_cn:
+                k, v = v, k
+        out[k] = v
+    return out
+
+
 class TranslationMemory:
-    def __init__(self, path: str = "", glossary: Optional[Dict] = None):
+    def __init__(self, path: str = "", glossary: Optional[Dict] = None, direction: str = "en2zh"):
         self.path = path
+        self.direction = direction
         self._lock = threading.Lock()
         self.data: Dict[str, str] = {}
         self.glossary: Dict[str, str] = {}
-        if glossary:
-            for k, v in glossary.items():
+        norm_gl = glossary_for_direction(glossary, direction)
+        if norm_gl:
+            for k, v in norm_gl.items():
                 self.glossary[self._key(k)] = v
         if path and os.path.isfile(path):
             try:
@@ -396,7 +468,47 @@ class TranslationMemory:
 # ----------------------------------------------------------------------
 # API 调用 + 返回校验
 # ----------------------------------------------------------------------
-def _build_prompt(texts: List[str], profession: str, glossary: Dict) -> str:
+def _build_prompt(texts: List[str], profession: str, glossary: Dict,
+                  direction: str = "en2zh", domain: str = "drawing") -> str:
+    if domain == "document":
+        target = "英文" if direction == "zh2en" else "简体中文"
+        gloss_lines = "\n".join(f"{k} = {v}" for k, v in glossary.items())
+        parts = [
+            f"你是专业翻译，请把以下文档内容准确、通顺地翻译成{target}。",
+            "保持原文语义完整、语气与专业术语一致；数字、单位、专有名词缩写、标点和符号保持原意，不得新增或篡改数字。",
+            "译文中用 ⟨1⟩ ⟨2⟩ 等占位符代表数字，位置和数量必须与原文一致。",
+            "如果原文已经含有目标语言文字（如中文文档里的英文专名），保留不译。",
+            "翻译要适合放入原文档版式：尽量简洁，不要扩写成原文没有的解释。",
+            "严格按编号输出「编号. 译文」，不要解释、不要额外编号，每个编号都要有对应译文。",
+        ]
+        if gloss_lines:
+            parts.append(f"术语统一按下表，不得自创：\n{gloss_lines}")
+        parts.append("\n待翻译内容：\n")
+        parts += [f"{i + 1}. {t}" for i, t in enumerate(texts)]
+        return "\n".join(parts)
+    if direction == "zh2en":
+        gloss_lines = "\n".join(f"{k} = {v}" for k, v in glossary.items())
+        parts = [
+            f"你是资深{profession}工程翻译，按国际工程图纸标注习惯把中文图纸内容译成英文。",
+            "数字、单位、尺寸、符号、图号、代号（如 DN100、PN16、Φ）原样保留，不得改动或新增数字。",
+            "译文中用 ⟨1⟩ ⟨2⟩ 占位符代表数字，位置和数量必须与原文一致。",
+            "译文简洁规范：短标注用英文工程名词短语并尽量全大写（如 给水管→WATER SUPPLY PIPE、平面图→PLAN）；"
+            "完整句子/多行说明译成通顺专业的英文句子，句首大写。",
+            "结合所属专业的工程语境意译，避免中式英语（如 家庭娱乐中心=FAMILY ENTERTAINMENT CENTER，"
+            "游乐设施=AMUSEMENT EQUIPMENT，给排水=WATER SUPPLY AND DRAINAGE，强电=ELECTRICAL，暖通=HVAC）。",
+            "原文来自 CAD 文字层，可能有断行或多余空格，请按通顺语义理解后翻译。",
+            "公司名、人名、地址、纯代号直接保留原文或返回空；列入待翻译的说明文字都要给出译文。",
+            "常见标题栏术语固定译法：剖面图=SECTION/SECTIONS，立面图=ELEVATION/ELEVATIONS，平面图=PLAN，"
+            "施工图阶段=ISSUED FOR CONSTRUCTION，设计图纸=DESIGN DRAWING，图纸名称=DRAWING TITLE，"
+            "设计阶段=DESIGN PHASE，分区=DISTRICT，图名=DRAWING TITLE，总说明=GENERAL NOTES。",
+            "只输出英文译文，严格按编号输出「编号. 译文」，不要解释、不要额外编号。",
+        ]
+        if gloss_lines:
+            parts.append(f"术语统一按下表，不得自创：\n{gloss_lines}")
+        parts.append("\n待翻译内容：\n")
+        parts += [f"{i + 1}. {t}" for i, t in enumerate(texts)]
+        return "\n".join(parts)
+
     gloss_lines = "\n".join(f"{k} = {v}" for k, v in glossary.items())
     parts = [
         f"你是资深{profession}工程翻译，按国内工程图纸标注习惯英译中。",
@@ -472,13 +584,16 @@ def translate_batch(
 
     last_err: Optional[Exception] = None
     answer: Dict[int, str] = {}
+    direction = cfg.get("direction", "en2zh")
+    prompt_glossary = glossary_for_direction(cfg.get("glossary") or {}, direction)
     for attempt in range(cfg["api_max_retries"] + 1):
         try:
             payload = {
                 "model": cfg["volc_endpoint_id"],
                 "messages": [{
                     "role": "user",
-                    "content": _build_prompt(protected, cfg["profession"], cfg["glossary"]),
+                    "content": _build_prompt(protected, cfg["profession"], prompt_glossary, direction,
+                                           cfg.get("domain", "drawing")),
                 }],
                 "temperature": 0.1,
                 "max_tokens": 2048,
@@ -519,7 +634,11 @@ def translate_batch(
             problems.append(f"[{orig_idx + 1}] 译文多出数字 {extra}：{texts[orig_idx]!r}")
             continue
 
-        zh = strip_stray_latin(restore_numbers(zh, nums), texts[orig_idx])
+        restored = restore_numbers(zh, nums)
+        if direction == "en2zh":
+            zh = strip_stray_latin(restored, texts[orig_idx])
+        else:
+            zh = re.sub(r"\s{2,}", " ", restored).strip()
         results[orig_idx] = zh
         if memory:
             memory.remember(texts[orig_idx], zh)
