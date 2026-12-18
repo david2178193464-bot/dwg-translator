@@ -7,6 +7,7 @@
 
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -115,7 +116,8 @@ components.html(
       try {
         var files = e.dataTransfer && e.dataTransfer.files;
         if (!files || !files.length) return;
-        var inputs = doc.querySelectorAll('input[type=file]');
+        var inputs = doc.querySelectorAll('[data-testid="stMain"] input[type=file], .main input[type=file]');
+        if (!inputs.length) inputs = doc.querySelectorAll('input[type=file]');
         if (!inputs.length) return;
         var input = inputs[inputs.length - 1];
         var dt = new DataTransfer();
@@ -286,14 +288,29 @@ DW_DEFAULTS = {
                       "ADJUST RING=调整环\nEXPANSION JOINT=膨胀节\nFLANGE=法兰"),
 }
 FILE_DEFAULTS = {
-    "target_lang": "en",
+    "target_lang": "zh",
     "batch_size": 8,
     "concurrency": 4,
     "make_compare": False,
     "glossary_text": "",
 }
+# 内置页面背景图（默认蜡笔小新；图片来自用户提供的素材，已上传为稳定链接）
+BUILTIN_BACKGROUNDS = [
+    ("蜡笔小新（默认）", "https://aka.doubaocdn.com/s/iZjMWCEVRF"),
+    ("追梦·励志红", "https://aka.doubaocdn.com/s/bRVgCJjQGR"),
+    ("蓝发眼罩少女", "https://aka.doubaocdn.com/s/RPxPPMaAA1"),
+    ("黑发红瞳少女", "https://aka.doubaocdn.com/s/U5HmpVSdaE"),
+    ("粉发·零二", "https://aka.doubaocdn.com/s/VhKZCAurxj"),
+]
+BG_WHITE_LABEL = "纯白（无背景）"
+BG_CUSTOM_LABEL = "自定义上传"
+if "bg_choice" not in st.session_state:
+    st.session_state["bg_choice"] = BUILTIN_BACKGROUNDS[0][0]
 dw_state = _get_state("dw_state", DW_DEFAULTS)
-file_state = _get_state("file_state", FILE_DEFAULTS)
+file_state = _get_state("file_state_v2", FILE_DEFAULTS)
+# CAD 专用变量提前初始化，避免切到文件翻译时未定义（NameError: cad_tb_mode）
+cad_tb_mode = dw_state.get("cad_title_block", "skip")
+cad_right_ratio = float(dw_state.get("cad_right_ratio", 0.30))
 
 if "dw_uploader_nonce" not in st.session_state:
     st.session_state["dw_uploader_nonce"] = 0
@@ -382,6 +399,20 @@ with st.sidebar:
         st.warning("这个接入点返回慢、还爱带多余格式，容易一直重试卡住。"
                    "建议换成 ep-m-20260807105048-mbckx")
     st.divider()
+
+    _bg_uploaded = None
+    with st.expander("🎨 页面背景（可选图 / 上传自己的图）", expanded=False):
+        _bg_labels = [x[0] for x in BUILTIN_BACKGROUNDS] + [BG_WHITE_LABEL, BG_CUSTOM_LABEL]
+        st.selectbox("选择网页背景", _bg_labels, key="bg_choice",
+                     help="默认蜡笔小新；可切换内置图片、纯白，或上传自己喜欢的图片")
+        if st.session_state.get("bg_choice") == BG_CUSTOM_LABEL:
+            _bg_uploaded = st.file_uploader(
+                "上传自定义背景图（JPG / PNG / WEBP）",
+                type=["jpg", "jpeg", "png", "webp", "bmp"],
+                key="bg_custom_upload",
+            )
+            st.caption("上传后自动铺满页面背景（只缩放到合适大小，不改格式）。")
+        st.caption("默认：蜡笔小新；切换后立即生效。")
 
     # 术语词典可视化数据（共享+自动）
     glossary_text = dw_state["glossary_text"]
@@ -577,9 +608,9 @@ with st.sidebar:
     else:
         with st.expander("📄 文件翻译配置（点击展开/收起）", expanded=True):
             target_lang = st.selectbox(
-                "翻译成", ["en", "zh"], index=0 if file_state["target_lang"] == "en" else 1,
-                format_func=lambda x: {"en": "英文（中文 → 英文）", "zh": "中文（英文 → 中文）"}[x],
-                key="file_target_w",
+                "翻译成", ["zh", "en"], index=0 if file_state["target_lang"] == "zh" else 1,
+                format_func=lambda x: {"zh": "中文（英文 → 中文）", "en": "英文（中文 → 英文）"}[x],
+                key="file_target_w_v2",
             )
             file_batch = st.slider("单批翻译数量", 1, 15, int(file_state["batch_size"]),
                                    key="file_batch_w")
@@ -599,6 +630,60 @@ with st.sidebar:
                 "concurrency": file_conc, "make_compare": file_make_compare,
                 "glossary_text": file_glossary_text,
             })
+
+# ======================================================================
+# 页面背景（默认蜡笔小新；可切换内置图 / 纯白 / 自定义上传）
+# ======================================================================
+_bg_choice = st.session_state.get("bg_choice", BUILTIN_BACKGROUNDS[0][0])
+_bg_url = ""
+for _bg_name, _bg_link in BUILTIN_BACKGROUNDS:
+    if _bg_choice == _bg_name:
+        _bg_url = _bg_link
+        break
+if _bg_choice == BG_CUSTOM_LABEL and _bg_uploaded is not None:
+    try:
+        _raw = _bg_uploaded.getvalue()
+        _sig = f"{len(_raw)}|{hashlib.md5(_raw).hexdigest()}"
+        _cache = st.session_state.get("bg_custom_cache") or {}
+        if _cache.get("sig") != _sig:
+            _data, _mime = _raw, "image/jpeg"
+            try:
+                from PIL import Image
+                _im = Image.open(io.BytesIO(_raw)).convert("RGB")
+                if _im.width > 1600:
+                    _im = _im.resize((1600, max(1, int(_im.height * 1600 / _im.width))))
+                _buf = io.BytesIO()
+                _im.save(_buf, format="JPEG", quality=80, optimize=True)
+                _data, _mime = _buf.getvalue(), "image/jpeg"
+            except Exception:
+                _ext = os.path.splitext(str(getattr(_bg_uploaded, "name", "")).lower())[1]
+                _mime = {".png": "image/png", ".webp": "image/webp", ".bmp": "image/bmp",
+                         ".gif": "image/gif"}.get(_ext, "image/jpeg")
+            _cache = {"sig": _sig,
+                      "uri": f"data:{_mime};base64," + base64.b64encode(_data).decode("ascii")}
+            st.session_state["bg_custom_cache"] = _cache
+        _bg_url = _cache["uri"]
+    except Exception:
+        _bg_url = ""
+if _bg_choice == BG_CUSTOM_LABEL and not _bg_url:
+    st.caption("已选择自定义背景：请在左侧「🎨 页面背景」里上传一张图片，或切回内置背景。")
+
+if _bg_url:
+    st.markdown(
+        "<style>\n"
+        ".stApp {\n"
+        f'  background-image: linear-gradient(rgba(255,255,255,0.62), rgba(255,255,255,0.62)), url("{_bg_url}") !important;\n'
+        "  background-size: cover !important;\n"
+        "  background-position: center center !important;\n"
+        "  background-repeat: no-repeat !important;\n"
+        "  background-attachment: fixed !important;\n"
+        "}\n"
+        '[data-testid="stAppViewContainer"] { background: transparent !important; }\n'
+        '[data-testid="stHeader"] { background: transparent !important; }\n'
+        '[data-testid="stSidebar"] { background: rgba(255,255,255,0.90) !important; }\n'
+        "</style>",
+        unsafe_allow_html=True,
+    )
 
 # ======================================================================
 # 构造图纸 / 文件各自的运行配置
