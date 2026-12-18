@@ -134,9 +134,10 @@
     setValue({cleared: true});
   });
 
-  window.addEventListener("streamlit:render", function (event) {
-    var d = (event && event.detail) || {};
-    args = d.args || {};
+  window.addEventListener("message", function (event) {
+    var data = (event && event.data) || {};
+    if (!data || data.type !== "streamlit:render") return;
+    args = data.args || {};
     if (args.image && img.getAttribute("src") !== args.image) {
       img.src = args.image;
     }
