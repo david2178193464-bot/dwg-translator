@@ -5,6 +5,8 @@
     streamlit run app.py
 """
 
+import base64
+import hashlib
 import json
 import os
 import shutil
@@ -21,6 +23,7 @@ from dwg_translator import (
     convert_dxf_to_dwg, dwg_converter_status, export_dxf_to_pdf, process_file,
     render_dxf_compare, render_pdf_compare, validate_config,
 )
+from dwg_translator.dxf_backend import render_dxf_selection_preview
 from dwg_translator.file_translate import (
     SUPPORTED_EXTS as FILE_SUPPORTED_EXTS, translate_document_file,
 )
@@ -38,6 +41,13 @@ GH_GLOSS_REPO_DEFAULT = "david2178193464-bot/dwg-translator"
 ZIP_MIN_FILES = 5
 
 st.set_page_config(page_title="工程图纸 / 文件翻译工具", layout="wide")
+
+# 自定义框选组件：在图纸预览图上拖动鼠标框出「不翻译区域」
+CAD_BBOX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dwg_translator", "bbox_selector")
+try:
+    cad_bbox_component = components.declare_component("cad_bbox_selector", path=CAD_BBOX_DIR)
+except Exception:  # noqa: BLE001
+    cad_bbox_component = None
 
 
 def _author_img_tag() -> str:
@@ -313,6 +323,35 @@ def _uploaded_names(key: str):
         return []
 
 
+def _cad_file_sig(path: str) -> str:
+    """按文件名 + 大小 + 修改时间生成签名，用于缓存预览图和区分同名新文件。"""
+    try:
+        stt = os.stat(path)
+        raw = f"{os.path.basename(path)}|{stt.st_size}|{stt.st_mtime_ns}".encode("utf-8", "ignore")
+    except OSError:
+        raw = str(path).encode("utf-8", "ignore")
+    return hashlib.md5(raw).hexdigest()[:14]
+
+
+def _build_cad_preview(q: dict, sig: str) -> dict:
+    """生成 CAD 预览图并保存缓存（DWG 会先转 DXF，与正式翻译用同一套转换器）。"""
+    base_dir = os.path.join(RUN_DIR, "_cad_box_preview", sig)
+    os.makedirs(base_dir, exist_ok=True)
+    src = q["path"]
+    dxf_path = src
+    if src.lower().endswith(".dwg"):
+        conv_dir = os.path.join(base_dir, "conv")
+        os.makedirs(conv_dir, exist_ok=True)
+        dxf_path = convert_dwg_to_dxf(src, out_dir=conv_dir)
+    png = os.path.join(base_dir, "preview.png")
+    meta = render_dxf_selection_preview(dxf_path, png, width_px=1200)
+    meta["sig"] = sig
+    meta["src_name"] = q["name"]
+    with open(os.path.join(base_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    return meta
+
+
 _dw_names_now = _uploaded_names(DW_UPLOADER_KEY)
 _has_cad_now = any(n.lower().endswith((".dxf", ".dwg")) for n in _dw_names_now)
 _has_pdf_now = any(n.lower().endswith(".pdf") for n in _dw_names_now)
@@ -445,7 +484,7 @@ with st.sidebar:
                     "右侧图框宽度占比", 0.10, 0.60,
                     float(dw_state.get("cad_right_ratio", 0.30)), 0.05,
                     key="dw_tb_ratio_w", disabled=(cad_tb_mode != "skip"),
-                    help="从图纸最右边界往左算的宽度比例；例如图框占右侧 40% 就调到 0.40",
+                    help="未手动框选时，从图纸最右边界往左按该宽度比例自动识别图框区域；例如图框占右侧 40% 就调到 0.40。页面下方可手动框选精确区域（优先手动框选）",
                 )
         elif not _has_pdf_now:
             st.info("上传图纸后，这里会自动出现对应类型的专用设置：CAD（DXF/DWG）只显示 CAD 设置，PDF 只显示 PDF 设置，不混用。")
@@ -546,7 +585,7 @@ with st.sidebar:
                                    key="file_batch_w")
             file_conc = st.slider("同时并发批次数", 1, 8, int(file_state["concurrency"]),
                                   key="file_conc_w")
-            file_make_compare = st.checkbox("生成前后对比预览（PDF / 图片，渲染较慢，想用再开）",
+            file_make_compare = st.checkbox("生成前后对比预览（PDF / 图片）",
                                             value=bool(file_state["make_compare"]), key="file_cmp_w")
             file_glossary_text = st.text_area(
                 "术语表（可选，每行：原文=译文）", height=110,
@@ -693,7 +732,13 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
                     job["progress"] = min(1.0, base + span * max(0.0, min(1.0, float(frac))))
 
             t0 = time.time()
-            qa, logs = process_file(src_path, out_path, cfg, progress_cb=_cb)
+            qa_cfg = dict(cfg)
+            _mb = (cfg.get("cad_manual_boxes") or {}).get(fname)
+            if isinstance(_mb, dict) and _mb.get("rect"):
+                qa_cfg["cad_manual_box"] = {"layout": _mb.get("layout"), "rect": _mb.get("rect")}
+            else:
+                qa_cfg.pop("cad_manual_box", None)
+            qa, logs = process_file(src_path, out_path, qa_cfg, progress_cb=_cb)
             if job.get("stop"):
                 raise _StopTranslation()
             job["progress"] = min(1.0, base + span)
@@ -988,6 +1033,100 @@ with tab_run:
         else:
             st.info("请先上传图纸文件（.dxf / .pdf / .dwg），上传后点「开始翻译」")
 
+        # ---------- 手动框选右侧不翻译区域（CAD 专用，可选） ----------
+        _cad_queue = [q for q in queue if q["name"].lower().endswith((".dxf", ".dwg"))]
+        _manual_boxes = st.session_state.setdefault("cad_manual_boxes", {})
+        _box_nonces = st.session_state.setdefault("cad_box_nonces", {})
+        if _cad_queue and cad_tb_mode == "skip":
+            with st.expander("✏️ 手动框选右侧不翻译区域（可选；不框选则自动识别）", expanded=True):
+                st.caption("在预览图上按住鼠标拖出右侧图框 / 标题栏 / 说明区，框内文字不翻译；不框选时按左侧「右侧图框宽度占比」自动识别。"
+                           "手动框选优先，且只对当前选中的这张图纸生效。")
+                if len(_cad_queue) > 1:
+                    _box_target = st.selectbox("选择要框选的图纸", [q["name"] for q in _cad_queue],
+                                               key="cad_box_target_w")
+                    _box_q = next(q for q in _cad_queue if q["name"] == _box_target)
+                else:
+                    _box_q = _cad_queue[0]
+                _sig = _cad_file_sig(_box_q["path"])
+                _meta = None
+                _meta_path = os.path.join(RUN_DIR, "_cad_box_preview", _sig, "meta.json")
+                if os.path.isfile(_meta_path):
+                    try:
+                        with open(_meta_path, encoding="utf-8") as f:
+                            _meta = json.load(f)
+                        if not (_meta and os.path.isfile(_meta.get("png_path", ""))):
+                            _meta = None
+                    except Exception:
+                        _meta = None
+                if _meta is None:
+                    st.caption("想要精确框选就先生成预览图；不想框选可以直接点「开始翻译」，系统会按自动识别处理。")
+                    if st.button("🖼 生成预览图并手动框选（仅首次需要渲染，约 20~60 秒）",
+                                 key=f"cad_box_gen_{_sig}"):
+                        try:
+                            with st.spinner("正在生成图纸预览图（首次需要渲染整张图，约 20~60 秒）…"):
+                                _meta = _build_cad_preview(_box_q, _sig)
+                        except Exception as _pe:
+                            _meta = None
+                            st.warning(f"预览图生成失败：{_pe}。也可以不框选，直接按自动识别翻译。")
+                        if _meta:
+                            st.rerun()
+                if _meta and cad_bbox_component is not None:
+                    _stored = _manual_boxes.get(_box_q["name"])
+                    if _stored and _stored.get("sig") != _sig:
+                        _manual_boxes.pop(_box_q["name"], None)
+                        _stored = None
+                    try:
+                        with open(_meta["png_path"], "rb") as _pf:
+                            _b64 = base64.b64encode(_pf.read()).decode("ascii")
+                        _nonce = int(_box_nonces.get(_box_q["name"], 0))
+                        _comp_key = f"cad_box_comp_{_sig}_{_nonce}"
+                        _val = cad_bbox_component(
+                            image="data:image/png;base64," + _b64,
+                            box=(_stored.get("norm") if _stored else None),
+                            clearNonce=_nonce,
+                            key=_comp_key, default=None,
+                        )
+                        if isinstance(_val, dict) and _val.get("cleared"):
+                            _manual_boxes.pop(_box_q["name"], None)
+                            _box_nonces[_box_q["name"]] = _nonce + 1
+                            try:
+                                st.session_state.pop(_comp_key, None)
+                            except Exception:
+                                pass
+                            st.rerun()
+                        if isinstance(_val, dict) and all(k in _val for k in ("x0", "y0", "x1", "y1")):
+                            _norm = {k: max(0.0, min(1.0, float(_val[k]))) for k in ("x0", "y0", "x1", "y1")}
+                            if _norm["x1"] - _norm["x0"] > 0.005 and _norm["y1"] - _norm["y0"] > 0.005:
+                                if not _stored or _stored.get("norm") != _norm:
+                                    _xl, _yl = _meta["xlim"], _meta["ylim"]
+                                    _dx0 = _xl[0] + _norm["x0"] * (_xl[1] - _xl[0])
+                                    _dx1 = _xl[0] + _norm["x1"] * (_xl[1] - _xl[0])
+                                    _dy_top = _yl[1] - _norm["y0"] * (_yl[1] - _yl[0])
+                                    _dy_bot = _yl[1] - _norm["y1"] * (_yl[1] - _yl[0])
+                                    _stored = {
+                                        "sig": _sig, "norm": _norm,
+                                        "layout": _meta["layout"],
+                                        "rect": [min(_dx0, _dx1), min(_dy_top, _dy_bot),
+                                                 max(_dx0, _dx1), max(_dy_top, _dy_bot)],
+                                    }
+                                    _manual_boxes[_box_q["name"]] = _stored
+                        if _stored:
+                            st.caption(f"✅ 手动框选已生效（布局：{_stored.get('layout', '')}），框内文字不翻译；仅对「{_box_q['name']}」生效。")
+                            if st.button("🗑 清除框选（改用自动识别）", key="cad_box_clear_btn"):
+                                _manual_boxes.pop(_box_q["name"], None)
+                                _box_nonces[_box_q["name"]] = _nonce + 1
+                                try:
+                                    st.session_state.pop(_comp_key, None)
+                                except Exception:
+                                    pass
+                                st.rerun()
+                    except Exception as _ce:
+                        st.caption(f"框选组件加载失败（不影响翻译，将使用自动识别）：{_ce}")
+                elif cad_bbox_component is None:
+                    st.caption("框选组件不可用，将使用自动识别。")
+        elif _cad_queue and cad_tb_mode == "translate":
+            st.caption("当前设置为「翻译右侧图框（整张图都翻）」，手动框选不生效；如需框选请先在左侧选择「不翻译右侧图框」。")
+
         if any(q["name"].lower().endswith(".dwg") for q in queue):
             _eng, _exe = dwg_converter_status()
             if _eng:
@@ -1025,7 +1164,16 @@ with tab_run:
                 st.session_state["job"] = new_job
                 gh_token = _secret("GITHUB_TOKEN")
                 gh_repo = _secret("GITHUB_REPO") or GH_GLOSS_REPO_DEFAULT
-                t = threading.Thread(target=_worker, args=(new_job, dict(run_config), gh_token, gh_repo),
+                _send_cfg = dict(run_config)
+                _boxes_to_send = {}
+                for _q in queue:
+                    _b = (st.session_state.get("cad_manual_boxes") or {}).get(_q["name"])
+                    if isinstance(_b, dict) and _b.get("rect") and _b.get("layout"):
+                        _boxes_to_send[_q["name"]] = {
+                            "layout": _b["layout"], "rect": _b["rect"], "sig": _b.get("sig", ""),
+                        }
+                _send_cfg["cad_manual_boxes"] = _boxes_to_send
+                t = threading.Thread(target=_worker, args=(new_job, _send_cfg, gh_token, gh_repo),
                                      daemon=True)
                 t.start()
                 time.sleep(0.2)
