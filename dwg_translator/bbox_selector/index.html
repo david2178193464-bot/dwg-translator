@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  #wrap { width: 100%; box-sizing: border-box; }
+  #stage { position: relative; width: 100%; line-height: 0; border: 1px solid #d0d7de; border-radius: 6px; overflow: hidden; background: #ffffff; cursor: crosshair; touch-action: none; user-select: none; }
+  #img { display: block; width: 100%; height: auto; pointer-events: none; user-select: none; -webkit-user-drag: none; }
+  #box { position: absolute; display: none; box-sizing: border-box; border: 2px solid #e11d48; background: rgba(225, 29, 72, 0.16); pointer-events: none; }
+  #box::after { content: "不翻译区域"; position: absolute; left: 4px; top: 4px; font-size: 12px; line-height: 1.2; color: #fff; background: #e11d48; padding: 1px 5px; border-radius: 3px; white-space: nowrap; }
+  #bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; font-size: 13px; color: #374151; flex-wrap: wrap; }
+  #info { flex: 1; min-width: 200px; }
+  #clear { border: 1px solid #d0d7de; background: #f6f8fa; color: #374151; border-radius: 5px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
+  #clear:hover { background: #eaeef2; }
+  #hint { color: #6b7280; font-size: 12px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="stage"><img id="img" alt="" draggable="false"><div id="box"></div></div>
+  <div id="bar"><span id="info">在预览图上按住鼠标拖动，框出不需要翻译的区域（例如右侧图框 / 标题栏）</span><button id="clear" type="button">清除框选</button></div>
+  <div id="hint">提示：重新拖动会替换原框选；不框选时翻译会自动识别右侧图框。</div>
+</div>
+<script>
+(function () {
+  var args = {};
+  var current = null;   // 已提交的框（归一化 0~1）
+  var dragging = false;
+  var dragStart = null;
+  var dragRect = null;
+  var cleared = false;
+  var lastSent = null;
+
+  function post(msg) {
+    msg.isStreamlitMessage = true;
+    window.parent.postMessage(msg, "*");
+  }
+  function setReady() { post({type: "streamlit:componentReady", apiVersion: 1}); }
+  function setHeight() {
+    var h = Math.ceil(document.getElementById("wrap").getBoundingClientRect().height + 12);
+    post({type: "streamlit:setFrameHeight", height: Math.max(160, h)});
+  }
+  function setValue(v) { post({type: "streamlit:setComponentValue", value: v, dataType: "json"}); }
+  function clamp(v) { return Math.max(0, Math.min(1, v)); }
+
+  var img = document.getElementById("img");
+  var stage = document.getElementById("stage");
+  var box = document.getElementById("box");
+  var info = document.getElementById("info");
+
+  function activeBox() {
+    if (dragging) return dragRect;
+    if (current) return current;
+    if (cleared) return null;
+    return args.box || null;
+  }
+  function draw() {
+    var b = activeBox();
+    if (!b) {
+      box.style.display = "none";
+      info.textContent = "在预览图上按住鼠标拖动，框出不需要翻译的区域（例如右侧图框 / 标题栏）";
+      return;
+    }
+    box.style.display = "block";
+    box.style.left = (clamp(b.x0) * 100) + "%";
+    box.style.top = (clamp(b.y0) * 100) + "%";
+    box.style.width = ((clamp(b.x1) - clamp(b.x0)) * 100) + "%";
+    box.style.height = ((clamp(b.y1) - clamp(b.y0)) * 100) + "%";
+    info.textContent = "已框选：左 " + Math.round(b.x0 * 100) + "% → 右 " + Math.round(b.x1 * 100) +
+      "%，上 " + Math.round(b.y0 * 100) + "% → 下 " + Math.round(b.y1 * 100) + "%（框内文字不翻译）";
+  }
+  function pos(e) {
+    var r = stage.getBoundingClientRect();
+    var w = r.width || 1, h = r.height || 1;
+    return {x: clamp((e.clientX - r.left) / w), y: clamp((e.clientY - r.top) / h)};
+  }
+
+  stage.addEventListener("pointerdown", function (e) {
+    if (!img.naturalWidth) return;
+    e.preventDefault();
+    try { stage.setPointerCapture(e.pointerId); } catch (err) {}
+    var p = pos(e);
+    dragStart = p;
+    dragRect = {x0: p.x, y0: p.y, x1: p.x, y1: p.y};
+    dragging = true;
+    current = null;
+    cleared = false;
+    draw();
+  });
+  stage.addEventListener("pointermove", function (e) {
+    if (!dragging || !dragStart) return;
+    var p = pos(e);
+    dragRect = {
+      x0: Math.min(dragStart.x, p.x), y0: Math.min(dragStart.y, p.y),
+      x1: Math.max(dragStart.x, p.x), y1: Math.max(dragStart.y, p.y)
+    };
+    draw();
+  });
+  function finishDrag(e) {
+    if (!dragging) return;
+    dragging = false;
+    try { stage.releasePointerCapture(e.pointerId); } catch (err) {}
+    var b = dragRect;
+    dragStart = null;
+    dragRect = null;
+    if (!b || (b.x1 - b.x0) < 0.01 || (b.y1 - b.y0) < 0.01) {
+      current = null;
+      draw();
+      return;
+    }
+    var norm = {
+      x0: Math.round(b.x0 * 10000) / 10000, y0: Math.round(b.y0 * 10000) / 10000,
+      x1: Math.round(b.x1 * 10000) / 10000, y1: Math.round(b.y1 * 10000) / 10000
+    };
+    current = norm;
+    draw();
+    lastSent = norm;
+    setValue(norm);
+  }
+  stage.addEventListener("pointerup", finishDrag);
+  stage.addEventListener("pointercancel", function (e) {
+    dragging = false; dragStart = null; dragRect = null; draw();
+  });
+
+  document.getElementById("clear").addEventListener("click", function () {
+    current = null;
+    dragging = false;
+    dragStart = null;
+    dragRect = null;
+    cleared = true;
+    draw();
+    lastSent = null;
+    setValue({cleared: true});
+  });
+
+  window.addEventListener("streamlit:render", function (event) {
+    var d = (event && event.detail) || {};
+    args = d.args || {};
+    if (args.image && img.getAttribute("src") !== args.image) {
+      img.src = args.image;
+    }
+    if (args.clearNonce !== undefined) {
+      // 新的组件实例重置：保留后端传入的 box
+      cleared = false;
+    }
+    current = null;
+    dragging = false;
+    draw();
+    setHeight();
+  });
+
+  img.addEventListener("load", function () { draw(); setHeight(); });
+  if (window.ResizeObserver) {
+    new ResizeObserver(function () { setHeight(); }).observe(document.getElementById("wrap"));
+  }
+  window.addEventListener("resize", setHeight);
+  setReady();
+})();
+</script>
+</body>
+</html>
