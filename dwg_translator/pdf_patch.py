@@ -76,6 +76,8 @@ def apply() -> None:
     pb.should_translate = _should
     pb._wrap_cjk = _wrap
     pb._write_text = _write_text
+    from . import pdf_layout_fix
+    pdf_layout_fix.apply()
 
     def process_pdf(input_path, output_path, config, progress_cb=None):
         _TLS.direction = (config or {}).get("direction", "en2zh")
