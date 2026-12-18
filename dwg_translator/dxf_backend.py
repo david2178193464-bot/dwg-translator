@@ -19,13 +19,26 @@ from .core import (
 
 TRANSLATION_LAYER = "CN_TRANSLATION"
 CN_TEXT_STYLE = "CN_TRANSLATION"
+EN_TRANSLATION_LAYER = "EN_TRANSLATION"
+EN_TEXT_STYLE = "EN_TRANSLATION"
 MAX_BLOCK_DEPTH = 8
 
 
-def ensure_cn_text_style(doc) -> str:
-    """译文必须用带中文字形的文字样式，否则原图样式（txt.shx 等西文 SHX）会把汉字显示成 ?????。
-    统一建/改一个 TrueType 宋体样式（Windows 自带 simsun.ttc），CAD 打开即可正常显示中文。"""
+def ensure_cn_text_style(doc, direction: str = "en2zh") -> str:
+    """译文必须用带对应字形的文字样式：中文用宋体（simsun.ttc），英文用 Arial（arial.ttf）。
+    否则原图样式（txt.shx 等）会把汉字显示成 ?????、把英文写成错误字体。"""
     try:
+        if direction == "zh2en":
+            if EN_TEXT_STYLE in doc.styles:
+                st = doc.styles.get(EN_TEXT_STYLE)
+            else:
+                st = doc.styles.add(EN_TEXT_STYLE, font="arial.ttf")
+            st.dxf.font = "arial.ttf"
+            try:
+                st.dxf.bigfont = ""
+            except Exception:  # noqa: BLE001
+                pass
+            return EN_TEXT_STYLE
         if CN_TEXT_STYLE in doc.styles:
             st = doc.styles.get(CN_TEXT_STYLE)
         else:
@@ -463,6 +476,8 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     模型空间和图纸空间布局都会处理；译文写进各布局的独立图层 CN_TRANSLATION（红色），不改原图元。
     """
     cfg = validate_config(config)
+    direction = cfg.get("direction", "en2zh")
+    trans_layer = EN_TRANSLATION_LAYER if direction == "zh2en" else TRANSLATION_LAYER
     logs: List[str] = []
     qa = QAReport()
 
@@ -503,8 +518,8 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         cleaned = strip_drawing_codes(src)
         it["tr_text"] = cleaned if cleaned else src
         # 整条只有图号/代号的跳过；带图号前缀的描述只翻描述部分
-        if should_translate(src):
-            if cleaned and cleaned != src and should_translate(cleaned):
+        if should_translate(src, direction):
+            if cleaned and cleaned != src and should_translate(cleaned, direction):
                 items.append(it)
             elif cleaned == src:
                 items.append(it)
@@ -516,7 +531,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     log(f"全部文字实体 {len(all_items)} 处（模型空间 {_msp_n}、图纸空间 {_ps_n}，布局：{', '.join(_lay_names)}），"
         f"其中待翻译 {len(items)} 处", 0.02)
 
-    memory = TranslationMemory(cfg.get("cache_path", ""), cfg["glossary"])
+    memory = TranslationMemory(cfg.get("cache_path", ""), cfg["glossary"], direction)
 
     if not items:
         try:
@@ -535,14 +550,14 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         qa.add_problem(p)
 
     log("正在排版落图…", 0.86)
-    if TRANSLATION_LAYER not in doc.layers:
-        doc.layers.add(TRANSLATION_LAYER, color=1)   # 红色，方便对照
+    if trans_layer not in doc.layers:
+        doc.layers.add(trans_layer, color=1)   # 红色，方便对照
     else:
         try:
-            doc.layers.get(TRANSLATION_LAYER).color = 1
+            doc.layers.get(trans_layer).color = 1
         except Exception:  # noqa: BLE001
             pass
-    cn_style = ensure_cn_text_style(doc)
+    cn_style = ensure_cn_text_style(doc, direction)
 
     # 按布局分组：每个布局单独算障碍、已放译文、图面边界
     by_layout: Dict[int, dict] = {}
@@ -637,7 +652,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             lay = it["layout"]
             new_ent = lay.add_text(zh, dxfattribs={
                 "height": fs,
-                "layer": TRANSLATION_LAYER,
+                "layer": trans_layer,
                 "style": cn_style,
                 "rotation": it["rotation"],
             })
