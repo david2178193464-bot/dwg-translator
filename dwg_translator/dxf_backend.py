@@ -363,9 +363,28 @@ def collect_entities(doc, skip_layers, include_blocks: bool = True) -> List[dict
         walk(layout, layout, 0)
 
     for it in items:
-        it["w"] = estimate_width(it["text"], it["height"])
-        it["box"] = _bbox(it["x"], it["y"], it["height"], it["w"], it["rotation"])
+        w = estimate_width(it["text"], it["height"])
+        it["w"] = w
+        it["box"] = _item_box(it, w)
     return items
+
+
+def _item_box(it: dict, est_w: float) -> Box:
+    """优先用 ezdxf 计算实体真实包围盒（MTEXT 多行/多行换行会占多行高度，旧算法只按单行算，
+    导致译文放在原文下方时仍压住多行原文）。失败时回退到粗略估算。"""
+    ent = it.get("entity")
+    if ent is not None and it.get("kind") in ("TEXT", "MTEXT", "ATTRIB"):
+        try:
+            from ezdxf import bbox as _ezbbox
+            ext = _ezbbox.extents([ent])
+            if ext.has_data:
+                x0, y0 = float(ext.extmin.x), float(ext.extmin.y)
+                x1, y1 = float(ext.extmax.x), float(ext.extmax.y)
+                if x1 > x0 and y1 > y0:
+                    return Box(x0, y0, x1, y1)
+        except Exception:  # noqa: BLE001
+            pass
+    return _bbox(it["x"], it["y"], it["height"], est_w, it["rotation"])
 
 
 def collect_line_obstacles(layout, thickness: float) -> List[Box]:
@@ -498,14 +517,31 @@ def filter_right_title_block(items: List[dict], ratio: float) -> Tuple[List[dict
 
 
 def filter_manual_box(items: List[dict], layout_name: str,
-                      rect: Tuple[float, float, float, float]) -> Tuple[List[dict], int]:
-    """CAD 图纸：按用户在预览图上手动框选的区域排除不翻译文字。
-    rect = (x_min, y_min, x_max, y_max)，图纸坐标；只作用于 layout_name 对应布局，
-    其他布局原样保留。框选区域内文字中心点落入矩形则跳过。返回 (保留条目, 被排除条数)。"""
+                      rect) -> Tuple[List[dict], int]:
+    """CAD 图纸：按用户在预览图上手动框选的一个或多个区域排除不翻译文字。
+    rect 可以是单个 (x_min,y_min,x_max,y_max)，也可以是矩形列表；图纸坐标；
+    只作用于 layout_name 对应布局，其他布局原样保留。框选区域内文字中心点落入任一矩形则跳过。
+    返回 (保留条目, 被排除条数)。"""
     if not items:
         return items, 0
-    x0, y0, x1, y1 = rect
-    if x1 <= x0 or y1 <= y0:
+    if rect is None:
+        return items, 0
+    if isinstance(rect, (list, tuple)) and rect and isinstance(rect[0], (int, float)):
+        raw_rects = [rect]
+    elif isinstance(rect, (list, tuple)):
+        raw_rects = list(rect)
+    else:
+        return items, 0
+    rects: List[Tuple[float, float, float, float]] = []
+    for r in raw_rects:
+        try:
+            if isinstance(r, (list, tuple)) and len(r) == 4:
+                x0, y0, x1, y1 = (float(v) for v in r)
+                if x1 > x0 and y1 > y0:
+                    rects.append((x0, y0, x1, y1))
+        except (TypeError, ValueError):
+            continue
+    if not rects:
         return items, 0
     kept: List[dict] = []
     skipped = 0
@@ -516,7 +552,7 @@ def filter_manual_box(items: List[dict], layout_name: str,
         b = it["box"]
         cx = (b.x0 + b.x1) / 2.0
         cy = (b.y_bottom + b.y_top) / 2.0
-        if x0 <= cx <= x1 and y0 <= cy <= y1:
+        if any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in rects):
             skipped += 1
             continue
         kept.append(it)
@@ -624,20 +660,29 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     except (TypeError, ValueError):
         _tb_ratio = 0.30
     _tb_ratio = max(0.05, min(0.7, _tb_ratio))
-    # 手动框选区域（网页预览图上框出的“不翻译区域”）：{"layout": "...", "rect": [x0,y0,x1,y1]}
+    # 手动框选区域（网页预览图上框出的“不翻译区域”）：支持一个或多个矩形
+    # {"layout": "...", "rects": [[x0,y0,x1,y1], ...], "rect": [x0,y0,x1,y1]}（rect 为旧版兼容）
     _manual_layout = ""
-    _manual_rect: Optional[Tuple[float, float, float, float]] = None
+    _manual_rects: List[Tuple[float, float, float, float]] = []
     _mb = raw_cfg.get("cad_manual_box")
     if isinstance(_mb, dict):
-        try:
-            _r = _mb.get("rect")
-            if isinstance(_r, (list, tuple)) and len(_r) == 4:
-                _rx0, _ry0, _rx1, _ry1 = (float(v) for v in _r)
-                if _rx1 > _rx0 and _ry1 > _ry0:
-                    _manual_rect = (_rx0, _ry0, _rx1, _ry1)
-                    _manual_layout = str(_mb.get("layout") or "Model")
-        except (TypeError, ValueError):
-            _manual_rect = None
+        _raw_rects = _mb.get("rects")
+        if not isinstance(_raw_rects, (list, tuple)):
+            _raw_rects = [_mb.get("rect")] if _mb.get("rect") is not None else []
+        # 兼容 rects 直接是单个矩形 [x0,y0,x1,y1]
+        if (_raw_rects and isinstance(_raw_rects[0], (int, float))
+                and len(_raw_rects) == 4):
+            _raw_rects = [_raw_rects]
+        for _r in _raw_rects:
+            try:
+                if isinstance(_r, (list, tuple)) and len(_r) == 4:
+                    _rx0, _ry0, _rx1, _ry1 = (float(v) for v in _r)
+                    if _rx1 > _rx0 and _ry1 > _ry0:
+                        _manual_rects.append((_rx0, _ry0, _rx1, _ry1))
+            except (TypeError, ValueError):
+                continue
+        if _manual_rects:
+            _manual_layout = str(_mb.get("layout") or "Model")
     cfg = validate_config(config)
     direction = cfg.get("direction", "en2zh")
     trans_layer = EN_TRANSLATION_LAYER if direction == "zh2en" else TRANSLATION_LAYER
@@ -687,10 +732,12 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             elif cleaned == src:
                 items.append(it)
     if _tb_mode == "skip":
-        if _manual_rect is not None:
-            items, _skipped_box = filter_manual_box(items, _manual_layout, _manual_rect)
-            log(f"已按手动框选跳过「{_manual_layout}」布局框选区域内文字 {_skipped_box} 处"
-                f"（其他布局不套用自动占比；想改回自动识别请点「清除框选」）")
+        if _manual_rects:
+            items, _skipped_box = filter_manual_box(items, _manual_layout, _manual_rects)
+            log(f"已按手动框选（{len(_manual_rects)} 个区域）跳过「{_manual_layout}」布局框选区域内文字 {_skipped_box} 处"
+                f"（其他布局不套用自动占比；想改回自动识别请点「清空全部」）")
+            if _skipped_box == 0:
+                log("提示：手动框选区域内没有找到待翻译文字，请检查框选位置，或改回自动识别。")
         elif _tb_ratio > 0:
             items, _skipped_right = filter_right_title_block(items, _tb_ratio)
             if _skipped_right:
@@ -778,19 +825,38 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         local_box = it["box_local"]
 
         natural = it["height"] * cfg["font_height_ratio"]
-        min_fs = natural * cfg["dxf_min_font_ratio"]
+        mode = cfg["translate_mode"]
+        if mode == "auto":
+            # 自动识别：允许比普通模式再小一点，尽量在原文附近放下
+            min_fs = natural * max(0.40, min(float(cfg["dxf_min_font_ratio"]), 0.50))
+        else:
+            min_fs = natural * cfg["dxf_min_font_ratio"]
 
-        prefer = cfg["translate_mode"] if cfg["translate_mode"] in {"right", "above"} else "right"
-        # 尝试顺序：避开表格线 → 缩一档仍避线 → 放弃避线保原字号 → 放弃避线并逐档缩字到下限
+        prefer = mode if mode in {"right", "above", "auto"} else "right"
         attempts = []
-        if line_obstacles:
-            attempts.append((natural, obstacles, False))
-            attempts.append((max(min_fs, natural * 0.85), obstacles, False))
-        attempts.append((natural, text_obstacles, bool(line_obstacles)))
-        f = natural * 0.85
-        while f >= min_fs - 1e-9:
-            attempts.append((f, text_obstacles, bool(line_obstacles)))
-            f *= 0.85
+        if prefer == "auto":
+            # 先用全部障碍（文字+表格线）逐档缩小找空位，优先不压线；实在放不下才放宽线障碍
+            seq = []
+            f = natural
+            while f >= min_fs - 1e-9:
+                seq.append(f)
+                f *= 0.85
+            if seq and seq[-1] > min_fs + 1e-6:
+                seq.append(min_fs)
+            for cand_fs in seq:
+                attempts.append((cand_fs, obstacles, False))
+            for cand_fs in seq:
+                attempts.append((cand_fs, text_obstacles, bool(line_obstacles)))
+        else:
+            # 尝试顺序：避开表格线 → 缩一档仍避线 → 放弃避线保原字号 → 放弃避线并逐档缩字到下限
+            if line_obstacles:
+                attempts.append((natural, obstacles, False))
+                attempts.append((max(min_fs, natural * 0.85), obstacles, False))
+            attempts.append((natural, text_obstacles, bool(line_obstacles)))
+            f = natural * 0.85
+            while f >= min_fs - 1e-9:
+                attempts.append((f, text_obstacles, bool(line_obstacles)))
+                f *= 0.85
 
         slot = None
         fs = natural
