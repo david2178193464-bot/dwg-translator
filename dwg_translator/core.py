@@ -78,7 +78,7 @@ DEFAULT_CONFIG: Dict = {
         "DEFPOINTS", "DIM", "DIMENSION", "AXIS", "TITLE",
         "BORDER", "HATCH", "FRAME", "TABLE", "REVISION",
     },
-    "translate_mode": "right",  # replace / above / right
+    "translate_mode": "auto",   # auto 自动识别位置（附近找空位+自动缩小） / replace / above / right
     "direction": "en2zh",       # en2zh 英译中 / zh2en 中译英
     "domain": "drawing",        # drawing 工程图纸 / document 通用文档
     "include_block_text": True,
@@ -175,8 +175,8 @@ def validate_config(config: Dict) -> Dict:
         except (TypeError, ValueError):
             cfg[key] = DEFAULT_CONFIG[key]
 
-    if cfg["translate_mode"] not in {"replace", "above", "right"}:
-        cfg["translate_mode"] = "right"
+    if cfg["translate_mode"] not in {"replace", "above", "right", "auto"}:
+        cfg["translate_mode"] = "auto"
     if cfg.get("direction") not in {"en2zh", "zh2en"}:
         cfg["direction"] = "en2zh"
     if cfg.get("domain") not in {"drawing", "document"}:
@@ -772,6 +772,42 @@ def shrink_step(fs: float, min_f: float, factor: float = 0.85) -> float:
     return max(min_f, fs * factor)
 
 
+def _auto_candidates(block: Box, text_width: float, h: float, gap: float,
+                     allow_left: bool = True):
+    """自动排版候选位置：优先原文右侧/下方/上方/左侧，并沿垂直/水平方向逐步滑动，
+    在原文附近找能放下的空白区域（放不下时外层会继续缩小字号重试）。"""
+    step_y = max(h * 0.95, gap * 0.8)
+    step_x = max(text_width * 0.28, h * 1.6, gap * 2.0)
+    shifts = [0.0, step_y, -step_y, 2 * step_y, -2 * step_y,
+              3 * step_y, -3 * step_y, 4 * step_y, -4 * step_y,
+              6 * step_y, -6 * step_y]
+    xshifts = [0.0, step_x, -step_x, 2 * step_x, -2 * step_x,
+               3 * step_x, -3 * step_x, 4 * step_x, -4 * step_x]
+    cands = []
+    # 1) 右侧
+    for dy in shifts:
+        cands.append((block.x1 + gap, block.y_bottom + dy))
+    # 2) 下方
+    for dx in xshifts:
+        cands.append((block.x0 + dx, block.y_bottom - gap - h))
+    # 3) 上方
+    for dx in xshifts:
+        cands.append((block.x0 + dx, block.y_top + gap + h * 0.2))
+    # 4) 左侧（如果允许）
+    if allow_left:
+        for dy in shifts:
+            cands.append((block.x0 - gap - text_width, block.y_bottom + dy))
+    # 去重保序
+    out = []
+    seen = set()
+    for x, y in cands:
+        k = (round(x, 4), round(y, 4))
+        if k not in seen:
+            seen.add(k)
+            out.append((x, y))
+    return out
+
+
 def find_slot(
     block: Box,
     text_width: float,
@@ -788,6 +824,7 @@ def find_slot(
     """
     找落点：按 prefer 指定首选方向，其余方向依次兜底。
     边界外、压原文障碍、压已放译文都跳过。返回 (x, baseline, 落点矩形)。
+    prefer="auto" 时在原文四周滑动找空白位置（放不下时外层会缩小字号再找）。
     allow_left=False 时不往原文左侧硬塞（右侧说明栏/图签区左侧就是图面，硬塞会把译文甩到别的图上）。
     """
     h = font_size
@@ -796,15 +833,18 @@ def find_slot(
     above = (block.x0, block.y_top + gap + h * 0.2)
     left = (block.x0 - gap - text_width, block.y_bottom)
 
-    if allow_left:
+    if prefer == "auto":
+        candidates = _auto_candidates(block, text_width, h, gap, allow_left=allow_left)
+    elif allow_left:
         order = {"right": [right, below, above, left],
                  "above": [above, right, below, left],
                  "below": [below, right, above, left]}
+        candidates = order.get(prefer, order["right"])
     else:
         order = {"right": [right, below, above],
                  "above": [above, right, below],
                  "below": [below, right, above]}
-    candidates = order.get(prefer, order["right"])
+        candidates = order.get(prefer, order["right"])
 
     for x, baseline in candidates:
         box = Box(x, baseline - h * 0.2, x + text_width, baseline + h * 0.8)
