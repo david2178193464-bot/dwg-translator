@@ -76,6 +76,12 @@ def apply() -> None:
         ui_theme.render()
     except Exception:
         pass
+    # 费用估算单价设置：每次 rerun 同步侧边栏输入值到 DEFAULT_CONFIG，供下方 validate_config 读取
+    try:
+        from . import cost_patch
+        cost_patch.render()
+    except Exception:
+        pass
     if _APPLIED:
         return
     _APPLIED = True
