@@ -222,6 +222,38 @@ html body [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p strong
   color: #334155 !important; font-weight: 700 !important;
 }
 
+/* 下拉选项：过长文字鼠标悬停后横向流动看全 */
+html body [data-baseweb="popover"] [role="option"],
+html body [role="listbox"] [role="option"] {
+  cursor: pointer !important;
+}
+html body [data-baseweb="popover"] [role="option"]:hover,
+html body [role="listbox"] [role="option"]:hover {
+  background: rgba(37, 99, 235, 0.07) !important;
+}
+html body [data-dw-marquee="1"] {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+html body [data-dw-marquee="1"]::-webkit-scrollbar {
+  display: none !important; width: 0 !important; height: 0 !important;
+}
+html body [data-dw-disabled-tip="1"] {
+  cursor: not-allowed !important;
+}
+/* 禁用的“自动微调修复”下方自动显示原因说明（纯 CSS，不依赖脚本） */
+html body [data-testid="stSidebar"] [data-testid="stCheckbox"]:has(input[type="checkbox"]:disabled) {
+  flex-wrap: wrap !important;
+}
+html body [data-testid="stSidebar"] [data-testid="stCheckbox"]:has(input[type="checkbox"]:disabled)::after {
+  content: "↑ 需先勾选上方「生成译文预览」，自动微调修复才会启用";
+  flex: 0 0 100%; display: block; width: 100%;
+  margin-top: 4px; padding-left: 24px;
+  font-size: 0.69rem !important; line-height: 1.45 !important;
+  font-weight: 500 !important; color: #8a9ab0 !important;
+  white-space: normal;
+}
+
 /* 隐藏 0 高度的辅助 iframe 占位 */
 html body [data-testid="stIFrame"] iframe[height="0"] {
   display: block !important; height: 0 !important; border: 0 !important;
@@ -255,10 +287,118 @@ _JS = """
     var doc = window.parent.document;
     var win = window.parent;
     if (!doc) return;
+    function stopOptionMarquee() {
+      try {
+        var st = win.__dwMarquee;
+        if (!st) return;
+        if (st.raf) { win.cancelAnimationFrame(st.raf); st.raf = 0; }
+        if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+        if (st.el) {
+          try { st.el.scrollLeft = 0; } catch (e) {}
+          try { st.el.style.textOverflow = st.origTextOverflow || ''; } catch (e) {}
+          try { st.el.removeAttribute('data-dw-marquee'); } catch (e) {}
+        }
+        st.el = null;
+        st.opt = null;
+      } catch (e) {}
+    }
+    function findOptionMarqueeHost(opt) {
+      try {
+        // 找到承载文字的最深叶子节点，再向上找真正被 ellipsis 截断、可 scrollLeft 的容器
+        var leaf = null;
+        var all = opt.querySelectorAll('*');
+        for (var i = 0; i < all.length; i++) {
+          var n = all[i];
+          if (!n || n.children.length > 0) continue;
+          if ((n.textContent || '').trim().length === 0) continue;
+          leaf = n;
+        }
+        if (!leaf) leaf = opt;
+        var el = leaf;
+        while (el && el !== opt.parentElement) {
+          if (el.clientWidth > 0 && (el.scrollWidth - el.clientWidth) > 1) return el;
+          if (el === opt) break;
+          el = el.parentElement;
+        }
+      } catch (e) {}
+      return null;
+    }
+    function startOptionMarquee(opt) {
+      try {
+        if (!opt) return;
+        var st = win.__dwMarquee || (win.__dwMarquee = {el: null, opt: null, raf: 0, timer: 0});
+        if (st.opt === opt) return;
+        stopOptionMarquee();
+        st.opt = opt;
+        var el = findOptionMarqueeHost(opt);
+        if (!el) return;
+        var max = el.scrollWidth - el.clientWidth;
+        if (max <= 1) return;
+        st.timer = setTimeout(function () {
+          try {
+            st.timer = 0;
+            if (!el.isConnected) return;
+            st.el = el;
+            st.origTextOverflow = el.style.textOverflow || '';
+            el.style.textOverflow = 'clip';
+            el.setAttribute('data-dw-marquee', '1');
+            var speed = 38; // px/s，慢速流动便于阅读
+            var startDelay = 260;
+            var travel = Math.max(1100, max / speed * 1000);
+            var pause = 520;
+            var period = travel * 2 + pause * 2;
+            var start = (win.performance && win.performance.now) ? win.performance.now() : Date.now();
+            function step(now) {
+              if (!el.isConnected) { stopOptionMarquee(); return; }
+              var m = el.scrollWidth - el.clientWidth;
+              if (m <= 1) { st.raf = 0; return; }
+              var tc = now - start - startDelay;
+              var pos = 0;
+              if (tc > 0) {
+                var t = tc % period;
+                if (t < travel) pos = m * (t / travel);
+                else if (t < travel + pause) pos = m;
+                else if (t < travel * 2 + pause) pos = m * (1 - (t - travel - pause) / travel);
+                else pos = 0;
+              }
+              el.scrollLeft = pos;
+              st.raf = win.requestAnimationFrame(step);
+            }
+            st.raf = win.requestAnimationFrame(step);
+          } catch (e) {}
+        }, 110);
+      } catch (e) {}
+    }
+    function optionFromEvent(node) {
+      try {
+        if (!node || !node.closest) return null;
+        return node.closest('[data-baseweb="popover"] [role="option"], [role="listbox"] [role="option"]');
+      } catch (e) { return null; }
+    }
     function applyDecor() {
       try {
+        var st = win.__dwMarquee;
+        if (st && st.opt && st.opt.isConnected === false) stopOptionMarquee();
         var sb = doc.querySelector('[data-testid="stSidebar"]');
         if (!sb) return;
+        // 侧边栏里的禁用复选框：悬停给出原因提示
+        try {
+          var cbs = sb.querySelectorAll('[data-testid="stCheckbox"]');
+          for (var i = 0; i < cbs.length; i++) {
+            var box = cbs[i];
+            var txt = box.textContent || '';
+            if (txt.indexOf('发现问题自动微调修复') >= 0) {
+              var inp = box.querySelector('input[type="checkbox"]');
+              if (inp && inp.disabled) {
+                box.setAttribute('data-dw-disabled-tip', '1');
+                box.title = '需先勾选上方「生成译文预览」，自动微调修复才会启用';
+              } else {
+                box.removeAttribute('data-dw-disabled-tip');
+                box.removeAttribute('title');
+              }
+            }
+          }
+        } catch (e) {}
         var rg = sb.querySelector('div[role="radiogroup"]');
         if (rg) {
           var root = rg.closest('[data-testid="stRadio"]') || rg.parentElement;
@@ -283,6 +423,30 @@ _JS = """
       doc.addEventListener('click', function () {
         setTimeout(schedule, 30);
         setTimeout(schedule, 420);
+      }, true);
+      doc.addEventListener('mouseover', function (e) {
+        var opt = optionFromEvent(e.target);
+        if (opt) startOptionMarquee(opt);
+      }, true);
+      doc.addEventListener('mouseout', function (e) {
+        try {
+          var st = win.__dwMarquee;
+          if (!st || !st.opt) return;
+          var opt = optionFromEvent(e.target);
+          if (!opt || opt !== st.opt) return;
+          var to = e.relatedTarget;
+          if (to && st.opt.contains(to)) return;
+          stopOptionMarquee();
+        } catch (err) {}
+      }, true);
+      doc.addEventListener('scroll', function (e) {
+        try {
+          var st = win.__dwMarquee;
+          if (!st || !st.opt) return;
+          // 自己设置 scrollLeft 触发的 scroll 事件不要误停走马灯
+          if (st.el && e.target === st.el) return;
+          if (e.target && e.target.closest && e.target.closest('[role="listbox"]')) stopOptionMarquee();
+        } catch (err) {}
       }, true);
       try {
         var mo = new MutationObserver(function () {
