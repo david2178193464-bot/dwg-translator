@@ -84,6 +84,8 @@ def apply() -> None:
     pb._write_text = _write_text
     from . import pdf_layout_fix
     pdf_layout_fix.apply()
+    from . import dxf_patch
+    dxf_patch.apply()
 
     def process_pdf(input_path, output_path, config, progress_cb=None):
         _TLS.direction = (config or {}).get("direction", "en2zh")
