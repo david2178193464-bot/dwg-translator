@@ -88,6 +88,12 @@ def apply() -> None:
         glossary_patch.install()
     except Exception:
         pass
+    # 文件翻译术语同步补丁：共用术语表 + 文件侧词典/上传入口 + 翻译合并共享/自动词库
+    try:
+        from . import file_glossary_patch
+        file_glossary_patch.install()
+    except Exception:
+        pass
     if _APPLIED:
         return
     _APPLIED = True
