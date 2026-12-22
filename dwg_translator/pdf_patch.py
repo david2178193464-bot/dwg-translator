@@ -94,6 +94,12 @@ def apply() -> None:
         file_glossary_patch.install()
     except Exception:
         pass
+    # 多人并发隔离补丁：会话级临时目录/用量隔离/缓存原子写/共享词库合并写/单价隔离
+    try:
+        from . import concurrency_patch
+        concurrency_patch.install()
+    except Exception:
+        pass
     if _APPLIED:
         return
     _APPLIED = True
