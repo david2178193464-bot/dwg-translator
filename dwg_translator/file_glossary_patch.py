@@ -21,13 +21,39 @@ _TEXT_AREA_PATCHED = False
 _FILE_TRANSLATE_PATCHED = False
 
 
+def _app_globals_from_stack():
+    """找到当前会话 app.py 的全局字典（并发 session 下不依赖全局 sys.modules['__main__']）。"""
+    try:
+        f = sys._getframe(1)
+        for _ in range(40):
+            if f is None:
+                break
+            g = f.f_globals
+            if isinstance(g, dict):
+                fp = str(g.get("__file__") or "").replace("\\", "/")
+                if fp.endswith("/app.py") and ("SHARED_GLOSS_PATH" in g or "shared_gloss" in g):
+                    return g
+            f = f.f_back
+    except Exception:
+        pass
+    try:
+        m = sys.modules.get("__main__")
+        if m is not None:
+            g = getattr(m, "__dict__", None)
+            if isinstance(g, dict):
+                return g
+    except Exception:
+        pass
+    return None
+
+
 def _manual_text_now() -> str:
     val = st.session_state.get("dw_gl_w")
     if isinstance(val, str):
         return val
-    main = sys.modules.get("__main__")
+    g = _app_globals_from_stack() or {}
     for attr in ("glossary_text", "file_glossary_text"):
-        v = getattr(main, attr, None)
+        v = g.get(attr)
         if isinstance(v, str) and v.strip():
             return v
     for key in ("dw_state_v2", "file_state_v2"):
@@ -39,11 +65,11 @@ def _manual_text_now() -> str:
 
 def _render_file_glossary_expander():
     """文件翻译侧边栏：与图纸翻译同款的「术语词典（搜索 / 翻页）+ 上传」。"""
-    main = sys.modules.get("__main__")
-    shared = getattr(main, "shared_gloss", None) if main is not None else None
+    g = _app_globals_from_stack() or {}
+    shared = g.get("shared_gloss")
     if not isinstance(shared, dict):
         shared = gp._load_json_dict(gp._SHARED_PATH)
-    auto = getattr(main, "auto_gloss", None) if main is not None else None
+    auto = g.get("auto_gloss")
     if not isinstance(auto, dict):
         auto = {}
 
@@ -118,17 +144,17 @@ def _merged_file_glossary(cfg_glossary):
             pair = gp._clean_pair(k, v)
             if pair:
                 manual[pair[0]] = pair[1]
-    main = sys.modules.get("__main__")
-    if main is not None:
+    g = _app_globals_from_stack()
+    if isinstance(g, dict):
         for attr in ("glossary_text", "file_glossary_text"):
-            txt = getattr(main, attr, None)
+            txt = g.get(attr)
             if isinstance(txt, str):
                 for k, v in gp._existing_pairs_from_text(txt):
                     manual.setdefault(k, v)
     layers = [manual]
-    if main is not None:
+    if isinstance(g, dict):
         for attr in ("glossary", "auto_gloss", "shared_gloss"):
-            d = getattr(main, attr, None)
+            d = g.get(attr)
             if isinstance(d, dict):
                 layers.append(d)
     layers.append(gp._load_json_dict(gp._SHARED_PATH))
@@ -184,11 +210,11 @@ def _patch_text_area():
             try:
                 dw_state["glossary_text"] = val
                 file_state["glossary_text"] = val
-                main = sys.modules.get("__main__")
-                if main is not None:
+                g = _app_globals_from_stack()
+                if isinstance(g, dict):
                     try:
-                        main.glossary_text = val
-                        main.file_glossary_text = val
+                        g["glossary_text"] = val
+                        g["file_glossary_text"] = val
                     except Exception:
                         pass
             except Exception:
