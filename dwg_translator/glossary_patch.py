@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""本地术语上传补丁：在「📖 术语词典」折叠区顶部加入上传入口。
+"""本地术语上传补丁：在「📖 术语词典」折叠区顶部加入上传入口，上传后并入共享术语词典。
 
 特点：
-- 每个浏览器会话（st.session_state）独立导入，只合并到当前用户的「术语表」文本框，不影响其他人；
+- 任何用户打开网页都可上传自己的本地术语，合并进共享词库 glossary_shared.json 并推送到 GitHub；
+- 其他用户刷新/重新打开网页即可在「术语词典」看到并使用；
 - 支持 txt / csv / tsv / xlsx / json / docx，每行或每两列：原文=译文（或原文,译文）；
-- 与已有术语（当前术语表 + 共享词库 + 自动词库）及文件内重复项自动去重（按术语原文，兼容中英顺序颠倒）；
-- 导入后写入术语表文本框，可继续编辑、删除，翻译时立即生效。
+- 重复自动过滤：与共享词库、自动词库、当前术语表及文件内重复项自动去重（按术语原文，兼容中英顺序颠倒）；
+- 配置 GITHUB_TOKEN 后持久同步到 GitHub；未配置则写入本机共享词库文件（服务重启后可能丢失）。
 """
 
 from __future__ import annotations
@@ -25,8 +26,12 @@ import streamlit as st
 _UPLOADER_KEY = "gloss_upload_files"
 _SEEN_KEY = "gloss_upload_seen"
 _MSG_KEY = "gloss_upload_msg"
+_LEVEL_KEY = "gloss_upload_level"
 _PATCHED = False
 _ORIG_EXPANDER = None
+_ROOT = _osp.dirname(_osp.dirname(_osp.abspath(__file__)))
+_SHARED_PATH = _osp.join(_ROOT, "glossary_shared.json")
+_GH_REPO_DEFAULT = "david2178193464-bot/dwg-translator"
 
 SUPPORTED_EXTS = ("txt", "csv", "tsv", "xlsx", "json", "docx")
 
@@ -350,12 +355,33 @@ def _load_json_dict(path: str) -> dict:
     return {}
 
 
-def _extra_existing_dicts():
-    """读取共享词库 + 自动词库 + 当前页面全局词库，用于跨来源去重。"""
-    root = _osp.dirname(_osp.dirname(_osp.abspath(__file__)))
+def _get_secret(key: str) -> str:
+    try:
+        val = st.secrets.get(key, "")  # type: ignore[attr-defined]
+        if val:
+            return str(val)
+    except Exception:
+        pass
+    return str(os.environ.get(key, "") or "")
+
+
+def _default_glossary_pairs():
+    """app.py 里内置的默认术语表（供共享导入去重使用）。"""
+    try:
+        main = sys.modules.get("__main__")
+        defaults = getattr(main, "DW_DEFAULTS", None)
+        if isinstance(defaults, dict):
+            return _existing_pairs_from_text(defaults.get("glossary_text", ""))
+    except Exception:
+        pass
+    return []
+
+
+def _extra_existing_dicts(extra_pairs=None, remote_dict=None):
+    """共享词库 + 自动词库 + 页面全局词库 + 当前术语表 + 内置默认术语，用于跨来源去重。"""
     dicts = []
-    dicts.append(_load_json_dict(_osp.join(root, "glossary_shared.json")))
-    dicts.append(_load_json_dict(_osp.join(root, "glossary_auto.json")))
+    dicts.append(_load_json_dict(_SHARED_PATH))
+    dicts.append(_load_json_dict(_osp.join(_ROOT, "glossary_auto.json")))
     dicts.append(_load_json_dict(_osp.join(tempfile.gettempdir(), "dwg_translator_run", "glossary_auto.json")))
     try:
         main = sys.modules.get("__main__")
@@ -365,7 +391,168 @@ def _extra_existing_dicts():
                 dicts.append(d)
     except Exception:
         pass
+    defaults = _default_glossary_pairs()
+    if defaults:
+        dicts.append(dict(defaults))
+    if extra_pairs:
+        dicts.append(dict(extra_pairs))
+    if isinstance(remote_dict, dict) and remote_dict:
+        dicts.append(remote_dict)
     return dicts
+
+
+def _merge_shared_dicts(*dicts):
+    """把多个术语字典按主词去重合并（靠前的字典优先）。"""
+    out, seen = {}, set()
+    for d in dicts:
+        if not isinstance(d, dict):
+            continue
+        for k, v in d.items():
+            pair = _clean_pair(k, v)
+            if not pair:
+                continue
+            ck = _canonical_key(*pair)
+            if ck in seen:
+                continue
+            seen.add(ck)
+            out[pair[0]] = pair[1]
+    return out
+
+
+def _main_shared_dict():
+    try:
+        main = sys.modules.get("__main__")
+        d = getattr(main, "shared_gloss", None)
+        if isinstance(d, dict):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def _update_main_shared(data: dict) -> None:
+    sg = _main_shared_dict()
+    if isinstance(sg, dict):
+        try:
+            sg.clear()
+            sg.update(data)
+        except Exception:
+            pass
+
+
+def _save_shared_local(data: dict) -> bool:
+    tmp = None
+    try:
+        parent = _osp.dirname(_osp.abspath(_SHARED_PATH))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{_SHARED_PATH}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _SHARED_PATH)
+        return True
+    except Exception:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        return False
+
+
+def _github_get_shared(token: str, repo: str):
+    """读取 GitHub 上当前的共享词库，返回 (dict, sha)；失败返回 ({}, None)。"""
+    if not token:
+        return {}, None
+    try:
+        import base64
+        import requests
+        repo = (repo or _GH_REPO_DEFAULT).strip().strip("/")
+        url = f"https://api.github.com/repos/{repo}/contents/glossary_shared.json"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+        r = requests.get(url, headers=headers, timeout=15, params={"ref": "main"})
+        if r.status_code == 200:
+            js = r.json()
+            raw = base64.b64decode(js.get("content", "") or "").decode("utf-8")
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}, js.get("sha")
+    except Exception:
+        pass
+    return {}, None
+
+
+def _github_put_shared(data: dict, token: str, repo: str, sha=None) -> bool:
+    if not token:
+        return False
+    try:
+        import base64
+        import requests
+        repo = (repo or _GH_REPO_DEFAULT).strip().strip("/")
+        url = f"https://api.github.com/repos/{repo}/contents/glossary_shared.json"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+        body = {
+            "message": "Update shared glossary (web upload)",
+            "content": base64.b64encode(
+                json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii"),
+            "branch": "main",
+        }
+        if sha:
+            body["sha"] = sha
+        r = requests.put(url, headers=headers, json=body, timeout=20)
+        return r.status_code in (200, 201)
+    except Exception:
+        return False
+
+
+def sync_shared_upload(new_pairs, own_text: str = ""):
+    """把上传术语去重后并入共享词库：先写本机 glossary_shared.json，再推 GitHub。
+
+    返回 dict：added / dup / local_ok / pushed / has_token / shared。
+    """
+    token = _get_secret("GITHUB_TOKEN")
+    repo = _get_secret("GITHUB_REPO") or _GH_REPO_DEFAULT
+    main_shared = _main_shared_dict() or {}
+    local_shared = _merge_shared_dicts(dict(main_shared), _load_json_dict(_SHARED_PATH))
+    remote_shared, sha = _github_get_shared(token, repo) if token else ({}, None)
+
+    own_pairs = _existing_pairs_from_text(own_text or "")
+    extra = _extra_existing_dicts(extra_pairs=own_pairs, remote_dict=remote_shared)
+    _, added, dup = merge_glossary_pairs("", new_pairs, extra_existing=extra)
+    if not added:
+        return {"added": [], "dup": dup, "local_ok": True, "pushed": False,
+                "has_token": bool(token), "shared": local_shared}
+
+    merged = _merge_shared_dicts(local_shared, remote_shared)
+    seen = {_canonical_key(k, v) for k, v in merged.items()}
+    for k, v in added:
+        pair = _clean_pair(k, v)
+        if not pair:
+            continue
+        ck = _canonical_key(*pair)
+        if ck not in seen:
+            seen.add(ck)
+            merged[pair[0]] = pair[1]
+
+    local_ok = _save_shared_local(merged)
+    _update_main_shared(merged)
+
+    pushed = False
+    if token:
+        pushed = _github_put_shared(merged, token, repo, sha)
+        if not pushed:
+            # 可能被别人的提交抢先导致 sha 过期：拉取最新远端合并后再试一次
+            remote2, sha2 = _github_get_shared(token, repo)
+            if remote2:
+                merged2 = _merge_shared_dicts(merged, remote2)
+                if merged2 != merged:
+                    merged = merged2
+                    local_ok = _save_shared_local(merged) or local_ok
+                    _update_main_shared(merged)
+            pushed = _github_put_shared(merged, token, repo, sha2)
+
+    return {"added": added, "dup": dup, "local_ok": local_ok, "pushed": pushed,
+            "has_token": bool(token), "shared": merged}
 
 
 # ----------------------------------------------------------------------
@@ -394,10 +581,10 @@ def _on_upload_change():
         if not new_files:
             return
 
-        existing_text = st.session_state.get("dw_gl_w")
-        if not isinstance(existing_text, str):
+        own_text = st.session_state.get("dw_gl_w")
+        if not isinstance(own_text, str):
             dw_state = st.session_state.get("dw_state_v2")
-            existing_text = dw_state.get("glossary_text", "") if isinstance(dw_state, dict) else ""
+            own_text = dw_state.get("glossary_text", "") if isinstance(dw_state, dict) else ""
 
         all_pairs = []
         invalid = 0
@@ -410,46 +597,64 @@ def _on_upload_change():
             invalid += bad
 
         if not all_pairs:
-            st.session_state[_MSG_KEY] = f"未从上传文件中识别到术语（忽略 {invalid} 行无效内容），请检查格式：每行/每两列 原文=译文"
-            st.session_state["gloss_upload_ok"] = False
+            st.session_state[_MSG_KEY] = (
+                f"未从上传文件中识别到术语（忽略 {invalid} 行无效内容），请检查格式：每行/每两列 原文=译文")
+            st.session_state[_LEVEL_KEY] = "info"
             return
 
-        new_text, added, dup = merge_glossary_pairs(
-            existing_text, all_pairs, extra_existing=_extra_existing_dicts())
+        res = sync_shared_upload(all_pairs, own_text=own_text)
+        added = res["added"]
+        dup = res["dup"]
         if added:
-            # 回调发生在下一轮 rerun 的脚本执行之前，此时可以安全写入控件状态
-            st.session_state["dw_gl_w"] = new_text
-            dw_state = st.session_state.get("dw_state_v2")
-            if isinstance(dw_state, dict):
-                dw_state["glossary_text"] = new_text
-        msg = f"已导入 {len(added)} 条术语"
-        if dup:
-            msg += f"，自动过滤重复 {dup} 条"
-        if invalid:
-            msg += f"，忽略无效行 {invalid} 行"
-        msg += "；已追加到上方术语表，可直接编辑或删除。"
+            msg = f"已共享导入 {len(added)} 条术语"
+            if dup:
+                msg += f"，自动过滤重复 {dup} 条"
+            if invalid:
+                msg += f"，忽略无效行 {invalid} 行"
+            msg += "。"
+            if res["pushed"]:
+                msg += "已同步到 GitHub 共享词库，其他用户刷新/重新打开网页即可看到。"
+                level = "ok"
+            elif res["has_token"]:
+                msg += "已写入本页共享词库，但 GitHub 同步失败，服务重启后可能丢失；可检查 GITHUB_TOKEN 权限后重试。"
+                level = "warn"
+            else:
+                msg += "已写入本机共享词库；未配置 GITHUB_TOKEN，服务重启后可能丢失。"
+                level = "warn"
+            if not res["local_ok"]:
+                msg += "（本机共享词库文件写入失败）"
+                level = "warn"
+        else:
+            msg = f"没有新增术语（自动过滤重复 {dup} 条"
+            if invalid:
+                msg += f"，忽略无效行 {invalid} 行"
+            msg += "），共享词库无变化。"
+            level = "info"
         st.session_state[_MSG_KEY] = msg
-        st.session_state["gloss_upload_ok"] = bool(added)
+        st.session_state[_LEVEL_KEY] = level
     except Exception as e:  # noqa: BLE001
         st.session_state[_MSG_KEY] = f"上传术语失败：{e}"
-        st.session_state["gloss_upload_ok"] = False
+        st.session_state[_LEVEL_KEY] = "warn"
 
 
 def _render_glossary_uploader():
     st.file_uploader(
-        "上传本地术语文件（txt / csv / tsv / xlsx / json / docx，可多选）",
+        "上传本地术语到共享词典（txt / csv / tsv / xlsx / json / docx，可多选）",
         type=list(SUPPORTED_EXTS),
         accept_multiple_files=True,
         key=_UPLOADER_KEY,
         on_change=_on_upload_change,
         help="每行或每两列：原文=译文（或原文,译文 / 制表符分隔）；表头行会自动忽略。"
-             "只合并到本人本次网页的术语表，不影响其他人；重复术语自动过滤。",
+             "上传后并入共享术语词典，所有人刷新/重新打开网页即可看到；重复术语自动过滤。",
     )
-    st.caption("上传后自动去重并追加到上方「术语表」，可继续编辑删除；每个浏览器会话独立。")
+    st.caption("上传后自动去重并写入共享词库；配置 GITHUB_TOKEN 会同步 GitHub 持久保存，所有人可见。")
     msg = st.session_state.get(_MSG_KEY)
     if msg:
-        if st.session_state.get("gloss_upload_ok", True):
+        level = st.session_state.get(_LEVEL_KEY, "info")
+        if level == "ok":
             st.success(msg)
+        elif level == "warn":
+            st.warning(msg)
         else:
             st.info(msg)
 
