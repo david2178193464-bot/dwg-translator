@@ -82,6 +82,12 @@ def apply() -> None:
         cost_patch.render()
     except Exception:
         pass
+    # 本地术语上传补丁：在「📖 术语词典」折叠区顶部加入上传入口
+    try:
+        from . import glossary_patch
+        glossary_patch.install()
+    except Exception:
+        pass
     if _APPLIED:
         return
     _APPLIED = True
