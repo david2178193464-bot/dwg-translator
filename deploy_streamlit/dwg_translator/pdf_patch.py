@@ -116,6 +116,12 @@ def apply() -> None:
         layer_preserve_patch.install()
     except Exception:
         pass
+    # CAD 全量翻译补丁：每处标注都翻译，相同原文仍只调用一次 API（PDF 去重选项不变）
+    try:
+        from . import cad_all_text_patch
+        cad_all_text_patch.install()
+    except Exception:
+        pass
 
     def process_pdf(input_path, output_path, config, progress_cb=None):
         _TLS.direction = (config or {}).get("direction", "en2zh")
