@@ -25,6 +25,7 @@ from dwg_translator import (
     render_dxf_compare, render_pdf_compare, validate_config,
 )
 from dwg_translator.dxf_backend import render_dxf_selection_preview
+from dwg_translator.text_pipeline import rows_to_csv
 from dwg_translator.file_translate import (
     SUPPORTED_EXTS as FILE_SUPPORTED_EXTS, translate_document_file,
 )
@@ -557,9 +558,9 @@ with st.sidebar:
                                        value=bool(dw_state["make_compare"]), key="dw_cmp_w",
                                        help="默认关闭以缩短处理时间；勾选后额外渲染一张对比图")
             dedupe_repeated = st.checkbox(
-                "相同原文只翻译一次（重复标注去重，版面更整洁）",
+                "相同原文只调用一次翻译（每处出现都落图）",
                 value=bool(dw_state.get("dedupe_repeated_text", True)), key="dw_dedupe_w",
-                help="同一页/同一布局里出现多次的完全相同文字（如多个相同家具尺寸标注），只翻译并落图第一处，其余保持原文；适用于 CAD 和 PDF 图纸")
+                help="完全相同的文字只送一次 API 翻译省费用，但译文会应用到每一处出现位置并分别落图，不再只有第一处有中文")
             out_formats = st.multiselect(
                 "翻译后输出格式（可多选）", ["DXF", "DWG", "PDF"],
                 default=dw_state["out_formats"],
@@ -1603,6 +1604,22 @@ with tab_run:
                         st.caption("想让大家共享新增术语：在 Streamlit Secrets 里配置 GITHUB_TOKEN 即可自动写回仓库")
                 with st.expander("处理日志"):
                     st.code("\n".join(res["logs"]))
+
+                _table = qa.extra.get("translation_table") or []
+                if _table:
+                    _stats = qa.extra.get("stats") or {}
+                    with st.expander(f"原文 → 译文对照表（含跳过清单，共 {len(_table)} 处）"):
+                        if _stats:
+                            st.caption("统计对齐：" + " + ".join(
+                                f"{k} {v}" for k, v in sorted(
+                                    _stats.items(), key=lambda kv: -kv[1])))
+                        st.dataframe(_table, width='stretch', height=360)
+                        st.download_button(
+                            "⬇️ 下载对照表 CSV（含跳过原因）",
+                            rows_to_csv(_table).encode("utf-8-sig"),
+                            file_name=f"{os.path.splitext(res['name'])[0]}_对照表.csv",
+                            mime="text/csv", key=f"dl_table_{idx}_{len(results)}",
+                        )
 
                 st.markdown("**下载译文**")
                 for i, r in enumerate(results):

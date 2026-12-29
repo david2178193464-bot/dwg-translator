@@ -369,6 +369,14 @@ _EN_NUM_WORDS = {
     "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80",
     "ninety": "90", "hundred": "100", "half": "0.5", "single": "1",
     "double": "2", "triple": "3", "once": "1", "twice": "2",
+    # 月份名译成数字月份是合理数字（June 2022 → 2022年6月），不算擅加；
+    # 建筑详图册 Base Build 清单曾因此被 QA 整组误杀（多出数字 6）
+    "january": "1", "february": "2", "march": "3", "april": "4",
+    "may": "5", "june": "6", "july": "7", "august": "8",
+    "september": "9", "october": "10", "november": "11", "december": "12",
+    "jan": "1", "feb": "2", "mar": "3", "apr": "4", "jun": "6",
+    "jul": "7", "aug": "8", "sep": "9", "sept": "9", "oct": "10",
+    "nov": "11", "dec": "12",
 }
 
 
@@ -469,7 +477,8 @@ class TranslationMemory:
 # API 调用 + 返回校验
 # ----------------------------------------------------------------------
 def _build_prompt(texts: List[str], profession: str, glossary: Dict,
-                  direction: str = "en2zh", domain: str = "drawing") -> str:
+                  direction: str = "en2zh", domain: str = "drawing",
+                  strict_numbers: bool = False) -> str:
     if domain == "document":
         target = "英文" if direction == "zh2en" else "简体中文"
         gloss_lines = "\n".join(f"{k} = {v}" for k, v in glossary.items())
@@ -516,7 +525,7 @@ def _build_prompt(texts: List[str], profession: str, glossary: Dict,
         "译文中用 ⟨1⟩ ⟨2⟩ 占位符代表数字，位置和数量必须与原文一致。",
         "译文简洁：短标注用工程短语，完整句子/多行说明请译成通顺专业的中文句子。",
         "结合所属专业的工程语境意译，不要生硬字面直译（如娱乐/游乐建筑里 ATTRACTION 指游乐设施/游乐区而非“吸引力”，"
-        "MARQUEE=雨篷，PORTAL=门廊，FEC=家庭娱乐中心）。",
+        "MARQUEE=雨篷，PORTAL=门廊，FOH=前场；FEC 是项目专名，保留 FEC 不展开）。",
         "原文来自 CAD 文字层，单词可能被多余空格或断行拆开（如 IN F ROM=IN FROM、TAN K=TANK、ROA D=ROAD），"
         "请按正确拼写理解后翻译，不要把拆开的字母逐段直译。",
         "公司名、人名、地址、纯代号直接保留原文或返回空；列入待翻译的说明文字都要给出译文。",
@@ -525,6 +534,10 @@ def _build_prompt(texts: List[str], profession: str, glossary: Dict,
         "DISTRICT=分区，DESCRIPTION=图名，GENERAL NOTES=总说明。",
         "严格按编号输出「编号. 译文」，不要解释、不要额外编号。",
     ]
+    if strict_numbers:
+        parts.append("【重试要求】上一版译文数字与原文对不上。本次必须逐字保留全部数字、"
+                     "编号、日期和占位符 ⟨n⟩，不得新增、删除或改动任何数字；"
+                     "英文月份可译为数字月份（如 June→6月），其余数字一律照抄。")
     if gloss_lines:
         parts.append(f"术语统一按下表，不得自创：\n{gloss_lines}")
     parts.append("\n待翻译内容：\n")
@@ -550,12 +563,84 @@ def translate_batch(
     """
     批量翻译。返回 (译文列表, 问题清单)。
     - 命中记忆库直接返回；
-    - 未命中走 API，编号不全/占位符对不上/多出数字 → 计入问题清单，不硬用；
-    - 指数退避重试。
+    - 未命中走 API，编号不全/占位符对不上/多出数字 → QA 兜底链：
+      1) 单条严格数字重试一次；2) 拆组逐段翻译；3) 仍失败则接受译文
+      并在问题清单标「QA警告」（对照表同步标注），不再静默整组丢弃；
+      译文为空才保留空值并明确计入问题清单。
+    - 指数退避重试（网络/编号不完整）。
     """
     cfg = validate_config(config)
     problems: List[str] = []
     results: List[str] = [""] * len(texts)
+    direction = cfg.get("direction", "en2zh")
+    prompt_glossary = glossary_for_direction(cfg.get("glossary") or {}, direction)
+    headers = {
+        "Authorization": f"Bearer {cfg['volc_api_key']}",
+        "Content-Type": "application/json",
+    }
+
+    def _api_call(protected: List[str], strict: bool = False) -> Dict[int, str]:
+        """一次批量 API 调用（含退避重试），返回 {编号: 译文}，失败返回 {}。"""
+        last_err: Optional[Exception] = None
+        answer: Dict[int, str] = {}
+        for attempt in range(cfg["api_max_retries"] + 1):
+            try:
+                payload = {
+                    "model": cfg["volc_endpoint_id"],
+                    "messages": [{
+                        "role": "user",
+                        "content": _build_prompt(protected, cfg["profession"],
+                                                 prompt_glossary, direction,
+                                                 cfg.get("domain", "drawing"),
+                                                 strict_numbers=strict),
+                    }],
+                    "temperature": 0.1,
+                    "max_tokens": 2048,
+                }
+                resp = requests.post(
+                    cfg["volc_base_url"].rstrip("/") + "/chat/completions",
+                    headers=headers, json=payload, timeout=cfg["api_timeout"],
+                )
+                resp.raise_for_status()
+                rj = resp.json()
+                record_usage(rj.get("usage"))
+                content = rj["choices"][0]["message"]["content"] or ""
+                answer = _parse_answer(content)
+                if set(range(1, len(protected) + 1)).issubset(answer.keys()):
+                    return answer
+                raise ValueError("API 返回编号不完整")
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                if attempt < cfg["api_max_retries"]:
+                    time.sleep(2 ** attempt)
+        if last_err is not None and not answer:
+            problems.append(f"API 翻译失败：{last_err}")
+        return answer
+
+    def _validate(zh: str, src_protected: str, nums: List[str],
+                  orig: str) -> Tuple[bool, str, str]:
+        """校验一条译文。返回 (是否通过, 还原后译文, 失败原因)。"""
+        zh = (zh or "").strip()
+        if not zh:
+            return False, "", "译文为空"
+        bad_ph = missing_placeholders(src_protected, zh)
+        if bad_ph:
+            return False, restore_numbers(zh, nums), f"占位符缺失 {bad_ph}"
+        restored = restore_numbers(zh, nums)
+        extra = extra_numbers(restored, orig)
+        if extra and not lenient:
+            return False, restored, f"译文多出数字 {extra}"
+        if direction == "en2zh":
+            restored = strip_stray_latin(restored, orig)
+        else:
+            restored = re.sub(r"\s{2,}", " ", restored).strip()
+        return True, restored, ""
+
+    def _translate_one(orig: str, strict: bool = False) -> Tuple[bool, str, str]:
+        """单条翻译+校验（QA 重试/拆组用）。"""
+        protected, nums = protect_numbers(orig)
+        answer = _api_call([protected], strict=strict)
+        return _validate(answer.get(1, ""), protected, nums, orig)
 
     # 1. 先查记忆库
     todo_idx: List[int] = []
@@ -577,71 +662,59 @@ def translate_batch(
         protected.append(p)
         nums_list.append(nums)
 
-    headers = {
-        "Authorization": f"Bearer {cfg['volc_api_key']}",
-        "Content-Type": "application/json",
-    }
-
-    last_err: Optional[Exception] = None
-    answer: Dict[int, str] = {}
-    direction = cfg.get("direction", "en2zh")
-    prompt_glossary = glossary_for_direction(cfg.get("glossary") or {}, direction)
-    for attempt in range(cfg["api_max_retries"] + 1):
-        try:
-            payload = {
-                "model": cfg["volc_endpoint_id"],
-                "messages": [{
-                    "role": "user",
-                    "content": _build_prompt(protected, cfg["profession"], prompt_glossary, direction,
-                                           cfg.get("domain", "drawing")),
-                }],
-                "temperature": 0.1,
-                "max_tokens": 2048,
-            }
-            resp = requests.post(
-                cfg["volc_base_url"].rstrip("/") + "/chat/completions",
-                headers=headers, json=payload, timeout=cfg["api_timeout"],
-            )
-            resp.raise_for_status()
-            rj = resp.json()
-            record_usage(rj.get("usage"))
-            content = rj["choices"][0]["message"]["content"] or ""
-            answer = _parse_answer(content)
-            if set(range(1, len(protected) + 1)).issubset(answer.keys()):
-                break
-            raise ValueError("API 返回编号不完整")
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            if attempt < cfg["api_max_retries"]:
-                time.sleep(2 ** attempt)
-
-    if last_err is not None and not answer:
-        problems.append(f"API 翻译失败：{last_err}")
+    answer = _api_call(protected)
+    if not answer:
         return results, problems
 
-    # 3. 逐条校验 + 还原数字
+    # 3. 逐条校验 + 还原数字；失败进 QA 兜底链，不直接丢弃
+    failed: List[Tuple[int, str, str]] = []  # (orig_idx, 候选译文, 失败原因)
     for local, orig_idx in enumerate(todo_idx, start=1):
-        zh = answer.get(local, "").strip()
-        src = protected[local - 1]
-        nums = nums_list[local - 1]
-
-        bad_ph = missing_placeholders(src, zh)
-        if bad_ph:
-            problems.append(f"[{orig_idx + 1}] 占位符缺失 {bad_ph}：{texts[orig_idx]!r}")
-            continue
-        extra = extra_numbers(restore_numbers(zh, nums), texts[orig_idx])
-        if extra and not lenient:
-            problems.append(f"[{orig_idx + 1}] 译文多出数字 {extra}：{texts[orig_idx]!r}")
-            continue
-
-        restored = restore_numbers(zh, nums)
-        if direction == "en2zh":
-            zh = strip_stray_latin(restored, texts[orig_idx])
+        ok, zh, why = _validate(answer.get(local, ""), protected[local - 1],
+                                nums_list[local - 1], texts[orig_idx])
+        if ok:
+            results[orig_idx] = zh
+            if memory:
+                memory.remember(texts[orig_idx], zh)
         else:
-            zh = re.sub(r"\s{2,}", " ", restored).strip()
-        results[orig_idx] = zh
-        if memory:
-            memory.remember(texts[orig_idx], zh)
+            failed.append((orig_idx, zh, why))
+
+    for orig_idx, candidate, why in failed:
+        orig = texts[orig_idx]
+        # 兜底 1：单条严格数字重试
+        ok, zh, why2 = _translate_one(orig, strict=True)
+        if ok:
+            results[orig_idx] = zh
+            if memory:
+                memory.remember(orig, zh)
+            continue
+        candidate = zh or candidate
+        why = why2 or why
+        # 兜底 2：拆组逐段（聚合段落按项目符号/分号拆开逐条译）
+        segments = [s.strip() for s in re.split(r"\s+(?=\*)\s*|;\s+", orig) if s.strip()]
+        if len(segments) > 1:
+            seg_zh: List[str] = []
+            seg_ok = True
+            for seg in segments:
+                ok_s, zh_s, _ = _translate_one(seg, strict=True)
+                if not ok_s:
+                    ok_s, zh_s, _ = _translate_one(seg, strict=True)
+                if not ok_s or not zh_s:
+                    seg_ok = False
+                    break
+                seg_zh.append(zh_s)
+            if seg_ok:
+                results[orig_idx] = " ".join(seg_zh)
+                if memory:
+                    memory.remember(orig, results[orig_idx])
+                continue
+        # 兜底 3：接受候选译文并标 QA 警告；无候选才明确失败
+        if candidate:
+            results[orig_idx] = candidate
+            problems.append(
+                f"QA警告（已接受译文，请人工核对{why}）：{orig!r}")
+        else:
+            problems.append(
+                f"[{orig_idx + 1}] 翻译失败（保留原文，{why}）：{orig!r}")
 
     if memory:
         memory.save()
@@ -672,6 +745,19 @@ def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
             return False
         if re.search(r"[.,;:!?()\[\]{}\"“”/\\]", s):
             return False
+        # P0：尺寸+缩略语/纯缩略语/设备编号不自动学习，避免错误译法
+        # （如 900X600 EAD=排风风阀）被写进共享词库后强制复用
+        try:
+            from .text_pipeline import abbreviations_for_profession
+            up = s.upper()
+            if up in abbreviations_for_profession(""):
+                return False
+            if re.match(r"^\d+(?:\.\d+)?\s*[xX×]\s*\d+", up):
+                return False
+            if re.match(r"^[A-Z]{1,6}(?:[-_][A-Z0-9]+)+$", up) and re.search(r"\d", up):
+                return False
+        except Exception:
+            pass
         low = " " + s.lower() + " "
         for bad in (" shall ", " must ", " may ", " will ", " is ", " are ", " be ",
                     " to ", " and ", " of ", " for ", " with ", " the ", " this ", " that "):
@@ -774,25 +860,43 @@ def shrink_step(fs: float, min_f: float, factor: float = 0.85) -> float:
 
 def _auto_candidates(block: Box, text_width: float, h: float, gap: float,
                      allow_left: bool = True):
-    """自动排版候选位置：优先原文右侧/下方/上方/左侧，并沿垂直/水平方向逐步滑动，
-    在原文附近找能放下的空白区域（放不下时外层会继续缩小字号重试）。"""
+    """自动排版候选位置：优先原文正下方（与原文水平居中对齐），其次上方，
+    再右侧/左侧兜底。房间标签等居中标注若优先放右侧，译文会跨墙落进
+    相邻房间（实测 MECHANICAL PLANT ROOM 译文右移 71 落入 CORRIDOR 1），
+    故下方/上方候选限制横向位移：译文中心不得超出原文水平范围外扩
+    一个字高，避免滑进相邻标注区域。下方被风量行等占住时靠碰撞检测
+    自动改选上方/右侧（放不下时外层会继续缩小字号重试）。"""
     step_y = max(h * 0.95, gap * 0.8)
     step_x = max(text_width * 0.28, h * 1.6, gap * 2.0)
+    # 右侧/左侧兜底的纵向滑动保留大范围：层高标注等右侧空间被占时
+    # 需要上下滑几行才有空位（样本 GROUND LEVEL 靠上滑 4 步落图）
     shifts = [0.0, step_y, -step_y, 2 * step_y, -2 * step_y,
               3 * step_y, -3 * step_y, 4 * step_y, -4 * step_y,
               6 * step_y, -6 * step_y]
-    xshifts = [0.0, step_x, -step_x, 2 * step_x, -2 * step_x,
-               3 * step_x, -3 * step_x, 4 * step_x, -4 * step_x]
+    center_x = (block.x0 + block.x1) / 2.0
+    centered_x = center_x - text_width / 2.0
+    max_center_shift = (block.x1 - block.x0) / 2.0 + h
+
+    def _capped(x: float) -> bool:
+        return abs((x + text_width / 2.0) - center_x) <= max_center_shift + 1e-9
+
+    # 下方/上方的横向候选：居中优先，其次左对齐、右对齐，再小步滑动
+    xs = [centered_x, block.x0, block.x1 - text_width]
+    for k in (1, 2, 3, 4):
+        xs.append(centered_x + k * step_x)
+        xs.append(centered_x - k * step_x)
+    xs = [x for x in xs if _capped(x)]
+
     cands = []
-    # 1) 右侧
+    # 1) 正下方（居中对齐原文中心）
+    for x in xs:
+        cands.append((x, block.y_bottom - gap - h))
+    # 2) 正上方（居中对齐原文中心）
+    for x in xs:
+        cands.append((x, block.y_top + gap + h * 0.2))
+    # 3) 右侧
     for dy in shifts:
         cands.append((block.x1 + gap, block.y_bottom + dy))
-    # 2) 下方
-    for dx in xshifts:
-        cands.append((block.x0 + dx, block.y_bottom - gap - h))
-    # 3) 上方
-    for dx in xshifts:
-        cands.append((block.x0 + dx, block.y_top + gap + h * 0.2))
     # 4) 左侧（如果允许）
     if allow_left:
         for dy in shifts:
@@ -820,6 +924,7 @@ def find_slot(
     margin: float,
     prefer: str = "right",
     allow_left: bool = True,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
 ) -> Optional[Tuple[float, float, Box]]:
     """
     找落点：按 prefer 指定首选方向，其余方向依次兜底。
@@ -848,9 +953,10 @@ def find_slot(
 
     for x, baseline in candidates:
         box = Box(x, baseline - h * 0.2, x + text_width, baseline + h * 0.8)
-        if box.x0 < margin or box.x1 > page_w - margin:
+        bx0, by0, bx1, by1 = bounds if bounds else (0.0, 0.0, page_w, page_h)
+        if box.x0 < bx0 + margin or box.x1 > bx1 - margin:
             continue
-        if box.y_bottom < margin or box.y_top > page_h - margin:
+        if box.y_bottom < by0 + margin or box.y_top > by1 - margin:
             continue
         if any(box.overlaps(o) for o in obstacles):
             continue

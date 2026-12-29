@@ -7,6 +7,14 @@
    `EN_ORIGINAL_BACKUP`（关闭状态，可在 CAD 中打开图层对照），避免长文本自动找空位失败/叠字；
 3. 整图翻译右侧图签时，只翻译关键内容（项目名、图名、阶段/状态、修订说明等）并原位替换，
    固定字段、公司信息、地址、版权声明、图号、日期等保持原文，避免图签被逐条译文挤乱。
+
+P0 流水线（text_pipeline）：
+4. 去重只省 API 调用：同一原文译文应用到每一处出现位置并分别落图；
+5. 相邻对齐的多行碎片先聚合为完整短语/段落再翻译，长段落原位整段落图；
+6. 专业缩略语确定性译法 + 术语表清洗，同一缩写不许多种译法；
+7. 设备编号/路径/日期/尺寸等预过滤并记录跳过原因，统计口径对齐，
+   产出原文→译文对照表（含跳过清单）；
+8. 模型空间译文落点约束在所属图纸空间视口的模型范围内，不溢进图签。
 """
 
 from __future__ import annotations
@@ -23,6 +31,12 @@ from . import dxf_backend as db
 from .core import (
     Box, QAReport, TranslationMemory, clean_dxf_text, estimate_width,
     strip_drawing_codes, validate_config,
+)
+from .text_pipeline import (
+    aggregate_items, classify_skip, containing_viewport,
+    deterministic_translation, find_numbering_markers, has_numbering_marker,
+    sanitize_glossary,
+    viewport_model_rects,
 )
 
 EN_BACKUP_LAYER = "EN_ORIGINAL_BACKUP"
@@ -359,6 +373,31 @@ def _add_inplace_translation(layout, it: dict, zh: str, trans_layer: str, cn_sty
         t.dxf.insert = orig.dxf.insert
 
 
+def _occ(it: dict) -> int:
+    """一个翻译单元覆盖的原文出现处数（聚合单元 = 成员行数）。"""
+    return int(it.get("agg_n", 1) or 1)
+
+
+def _add_agg_note_translation(layout, it: dict, zh: str, trans_layer: str,
+                              cn_style: str, font_ratio: float,
+                              max_width: Optional[float] = None) -> None:
+    """聚合长段落原位整段落图：MTEXT 放在原文并集框内自动换行，
+    保证经图纸空间视口打印时仍落在原说明区域，不溢进图签。"""
+    box = it["box"]
+    width = max(float(box.x1 - box.x0), float(it["height"]))
+    if max_width and max_width > float(it["height"]):
+        width = min(width, float(max_width))
+    avail_h = max(float(box.y_top - box.y_bottom), float(it["height"]))
+    h = float(it["height"]) * max(0.3, min(float(font_ratio or 0.8), 1.2))
+    h = _fit_mtext_height(zh, h, width, avail_h)
+    m = layout.add_mtext(zh, dxfattribs={
+        "layer": trans_layer, "style": cn_style,
+        "char_height": h, "attachment_point": 1,
+    })
+    m.dxf.insert = (float(box.x0), float(box.y_top))
+    m.dxf.width = width
+
+
 def process_dxf(input_path: str, output_path: str, config: Dict,
                 progress_cb=None) -> Tuple[QAReport, List[str]]:
     raw_cfg = config if isinstance(config, dict) else {}
@@ -395,6 +434,10 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
 
     cfg = validate_config(config)
     direction = cfg.get("direction", "en2zh")
+    profession = str(cfg.get("profession") or "")
+    if direction == "en2zh":
+        # 清洗共享/自动术语表中的历史误译并强制并入专业缩略语
+        cfg["glossary"] = sanitize_glossary(cfg.get("glossary"), profession)
     trans_layer = db.EN_TRANSLATION_LAYER if direction == "zh2en" else db.TRANSLATION_LAYER
     logs: List[str] = []
     qa = QAReport()
@@ -429,16 +472,72 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         log(f"已修复布局视口（主视口/浮动视口错位）{n_vp} 处")
 
     raw_items = db.collect_entities(doc, cfg["skip_layers"], cfg["include_block_text"])
+    # 对照表：每个原文实体一行，状态随流水线更新；统计以此对齐
+    _rows: Dict[int, dict] = {}
+    for it in raw_items:
+        _rows[id(it)] = {
+            "原文": it["text"], "译文": "", "状态": "待处理", "原因": "",
+            "布局": it.get("layout_name", "Model"), "图层": it.get("layer", ""),
+            "聚合行数": 1,
+        }
+
+    def _mark(it: dict, status: str, reason: str = "", zh: str = "") -> None:
+        members = it.get("items") or [it]
+        for m in members:
+            row = _rows.get(id(m))
+            if row is None:
+                continue
+            row["状态"] = status
+            row["原因"] = reason
+            if zh:
+                row["译文"] = zh
+            row["聚合行数"] = len(members)
+
+    def _finalize_stats() -> None:
+        """统计口径对齐：全部文字实体 = 各状态之和；对照表随 QA 返回供 UI 下载。"""
+        stats: Dict[str, int] = {}
+        for row in _rows.values():
+            stats[row["状态"]] = stats.get(row["状态"], 0) + 1
+        qa.extra["stats"] = stats
+        qa.extra["skip_reasons"] = dict(_skip_reasons)
+        qa.extra["translation_table"] = [_rows[id(it)] for it in raw_items]
+        total = len(raw_items)
+        accounted = sum(stats.values())
+        detail = " + ".join(f"{k} {v}" for k, v in
+                             sorted(stats.items(), key=lambda kv: -kv[1]))
+        log(f"统计对齐：全部文字 {total} 处 = {detail}"
+            + ("" if accounted == total else f"（警告：分类合计 {accounted} ≠ 总数）"))
+
+    # 说明编号实体（「2.」独立实体）：不送翻译、原位保留与译文逐条对应，
+    # 同时作为聚合断段信号，防止相邻条目合成整段（建筑详图册实测）
+    _numbering_markers = find_numbering_markers(raw_items)
+    _marker_ids = {id(m) for m in _numbering_markers}
+    if _numbering_markers:
+        log(f"识别说明编号 {len(_numbering_markers)} 处（原位保留，聚合按编号断段）")
+
+    _skip_reasons: Dict[str, int] = {}
     items = []
     for it in raw_items:
         src = it["text"]
         cleaned = strip_drawing_codes(src)
         it["tr_text"] = cleaned if cleaned else src
-        if _should_translate(src, direction):
-            if cleaned and cleaned != src and _should_translate(cleaned, direction):
-                items.append(it)
-            elif cleaned == src:
-                items.append(it)
+        reason = classify_skip(src, direction, profession)
+        if reason is None and cleaned and cleaned != src:
+            if classify_skip(cleaned, direction, profession) is None:
+                it["tr_text"] = cleaned
+            else:
+                it["tr_text"] = src
+        if reason is not None:
+            if id(it) in _marker_ids:
+                reason = "说明编号（原位保留，与译文逐条对应）"
+            _skip_reasons[reason] = _skip_reasons.get(reason, 0) + 1
+            _mark(it, "跳过（预过滤）", reason)
+            continue
+        items.append(it)
+    if _skip_reasons:
+        detail = "、".join(f"{k} {v} 处" for k, v in
+                            sorted(_skip_reasons.items(), key=lambda kv: -kv[1]))
+        log(f"预过滤跳过 {sum(_skip_reasons.values())} 处（{detail}）")
 
     # ---------- 图签 / 不翻译区域 ----------
     _tb_layouts = _detect_title_block_layouts(raw_items)
@@ -448,7 +547,11 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     _title_key_ids = set()
     if _tb_mode == "skip":
         if _manual_rects:
+            _before_ids = {id(x) for x in items}
             items, _skipped_box = db.filter_manual_box(items, _manual_layout, _manual_rects)
+            for _x in raw_items:
+                if id(_x) in _before_ids and all(_x is not y for y in items):
+                    _mark(_x, "跳过（手动框选）", "手动框选不翻译区域")
             log(f"已按手动框选（{len(_manual_rects)} 个区域）跳过「{_manual_layout}」布局框选区域内文字 {_skipped_box} 处"
                 f"（其他布局不套用自动占比；想改回自动识别请点「清空全部」）")
             if _skipped_box == 0:
@@ -466,6 +569,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                     cx = (it["box"].x0 + it["box"].x1) / 2.0
                     if cx > threshold:
                         skipped_auto += 1
+                        _mark(it, "跳过（右侧图框）", "右侧图框/标题栏不翻译")
                         continue
                 kept_auto.append(it)
             items = kept_auto
@@ -491,6 +595,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                     kept.append(it)
                 else:
                     _title_skip_n += 1
+                    _mark(it, "跳过（右侧图框）", "整图模式下图签非关键栏位保持原文")
             else:
                 kept.append(it)
         items = kept
@@ -510,33 +615,49 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 it["_units"] = units
                 _long_notes.append(it)
 
-    # 去重（长说明/关键图签条目不去重，保证原位替换完整）
-    if _dedupe_rep and items:
-        _seen_rep = set()
-        _uniq_items = []
-        _dup_n = 0
-        for it in items:
-            if it.get("_keep_all"):
-                _uniq_items.append(it)
-                continue
-            _rep_key = (it.get("layout_name", ""),
-                        " ".join(str(it.get("tr_text") or it["text"]).split()).strip().upper())
-            if _rep_key[1] and _rep_key in _seen_rep:
-                _dup_n += 1
-                continue
-            _seen_rep.add(_rep_key)
-            _uniq_items.append(it)
-        items = _uniq_items
-        if _dup_n:
-            log(f"相同原文只翻译一次：跳过重复文字 {_dup_n} 处（每处保留首次出现）")
+    # ---------- 多行碎片聚合（相邻对齐上下行合并为完整短语/段落） ----------
+    _special = [it for it in items if it.get("_mode")]
+    _agg_pool = [it for it in items if not it.get("_mode")]
+    _units = aggregate_items(_agg_pool, markers=_numbering_markers)
+    _agg_groups = [u for u in _units if _occ(u) > 1]
+    for u in _units:
+        if (_occ(u) > 1 and len(str(u.get("tr_text") or "")) >= 80) \
+                or (has_numbering_marker(u, _numbering_markers)
+                    and _is_direct_entity(u)):
+            # 聚合长段落/编号说明条目：原位整段落图，与编号逐条对应，
+            # 避免碎片溢进图签/打印范围外或被自动找空位挪到相邻区域
+            u["_mode"] = "agg_note"
+            u["_keep_all"] = True
+    items = _special + _units
+    if _agg_groups:
+        log(f"多行碎片聚合 {len(_agg_groups)} 组（共 {sum(_occ(u) for u in _agg_groups)} 行"
+            f"合并为完整短语/段落翻译）")
 
-    qa.total = len(items)
+    # 去重只省 API 调用：相同原文只送一次翻译，译文逐处落图，不再删重复出现
+    _occ_total = sum(_occ(it) for it in items)
+    _uniq_keys = {" ".join(str(it.get("tr_text") or it["text"]).split()).strip().upper()
+                  for it in items}
+    _dup_occ = _occ_total - len(_uniq_keys)
+    if _dup_occ > 0:
+        log(f"相同原文只调用一次翻译：唯一文本 {len(_uniq_keys)} 条，"
+            f"重复出现 {_dup_occ} 处将逐处落图")
+
+    qa.total = _occ_total
     qa.extra["all_text"] = len(raw_items)
     _lay_names = sorted({it["layout_name"] for it in raw_items})
     _msp_n = sum(1 for it in raw_items if it["layout_name"] == "Model")
     _ps_n = len(raw_items) - _msp_n
     log(f"全部文字实体 {len(raw_items)} 处（模型空间 {_msp_n}、图纸空间 {_ps_n}，布局：{', '.join(_lay_names)}），"
-        f"其中待翻译 {len(items)} 处", 0.02)
+        f"其中待翻译 {_occ_total} 处", 0.02)
+
+    _qa_warnings: List[str] = []
+
+    def _warning_for(src_key: str) -> str:
+        """QA 兜底接受的译文在对照表原因列标注警告（问题清单同步记录）。"""
+        for p in _qa_warnings:
+            if src_key and src_key in p:
+                return "QA警告：译文经重试/拆组仍有数字差异，已接受请人工核对"
+        return ""
 
     memory = TranslationMemory(cfg.get("cache_path", ""), cfg["glossary"], direction)
 
@@ -548,6 +669,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         except Exception as e:  # noqa: BLE001
             log(f"保存失败：{e}")
             qa.add_problem(f"保存失败：{e}")
+        _finalize_stats()
         return qa, logs
 
     # ---------- 长说明逐段翻译（每段单独请求，避免超出 max_tokens / 多行被截断） ----------
@@ -566,6 +688,8 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             note_units, cfg_long, memory, logs, progress_cb=None)
         for p in note_problems:
             qa.add_problem(p)
+            if p.startswith("QA警告"):
+                _qa_warnings.append(p)
         for it in _long_notes:
             parts = []
             missing = 0
@@ -580,16 +704,33 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 qa.add_problem(f"长说明有 {missing} 段未译出，已保留原文：{it.get('text', '')[:30]!r}")
             it["_zh"] = "\n\n".join(parts)
 
-    # ---------- 常规条目翻译 ----------
+    # ---------- 常规条目翻译（缩略语确定性译法优先，不送模型） ----------
     trans_items = [it for it in items if it.get("_mode") != "long_note"]
     result_map: Dict[str, str] = {}
     unique_n = note_unique
-    if trans_items:
-        result_map, problems, regular_unique = db._translate_unique(
-            trans_items, cfg, memory, logs, progress_cb)
+    api_items = []
+    det_unique = set()
+    for it in trans_items:
+        src_key = (it.get("tr_text") or it["text"]).strip()
+        det = deterministic_translation(src_key, profession) \
+            if direction == "en2zh" else None
+        if det:
+            result_map[src_key.upper()] = det
+            det_unique.add(src_key.upper())
+        else:
+            api_items.append(it)
+    if det_unique:
+        log(f"专业缩略语确定性译法 {len(det_unique)} 条唯一文本（不调用 API，译法强制一致）")
+    unique_n += len(det_unique)
+    if api_items:
+        api_map, problems, regular_unique = db._translate_unique(
+            api_items, cfg, memory, logs, progress_cb)
+        result_map.update(api_map)
         unique_n += regular_unique
         for p in problems:
             qa.add_problem(p)
+            if p.startswith("QA警告"):
+                _qa_warnings.append(p)
     qa.unique = unique_n
 
     log("正在排版落图…", 0.86)
@@ -615,16 +756,37 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 src_key = (it.get("tr_text") or it["text"]).strip()
                 zh = (result_map.get(src_key.upper()) or "").strip()
             if not zh or (direction == "en2zh" and zh.upper() == (it.get("text") or "").strip().upper()):
-                qa.skipped += 1
+                qa.skipped += _occ(it)
+                _mark(it, "翻译失败（保留原文）", "模型未返回译文或与原文相同，QA兜底后仍失败", zh)
                 continue
             try:
-                it["entity"].dxf.layer = backup_name
-                _add_inplace_translation(it["layout"], it, zh, trans_layer, cn_style)
-                qa.translated += 1
-                qa.placed += 1
+                if mode == "agg_note":
+                    for m in it.get("items") or [it]:
+                        if _is_direct_entity(m):
+                            m["entity"].dxf.layer = backup_name
+                    _vp = containing_viewport(
+                        viewport_model_rects(doc),
+                        (it["box"].x0 + it["box"].x1) / 2.0,
+                        (it["box"].y_bottom + it["box"].y_top) / 2.0) \
+                        if it.get("layout_name") == "Model" else None
+                    _max_w = (_vp["x1"] - float(it["box"].x0)) if _vp else None
+                    _add_agg_note_translation(it["layout"], it, zh, trans_layer,
+                                              cn_style, cfg["font_height_ratio"],
+                                              max_width=_max_w)
+                else:
+                    it["entity"].dxf.layer = backup_name
+                    _add_inplace_translation(it["layout"], it, zh, trans_layer, cn_style)
+                qa.translated += _occ(it)
+                qa.placed += _occ(it)
+                _reason = "原位整段替换" if mode in ("agg_note", "long_note") else ""
+                _warn = _warning_for((it.get("tr_text") or it["text"]).strip())
+                if _warn:
+                    _reason = f"{_reason}；{_warn}" if _reason else _warn
+                _mark(it, "已落图", _reason, zh)
             except Exception as e:  # noqa: BLE001
                 qa.add_problem(f"原位替换失败：{it.get('text', '')[:30]!r}（{e}）")
-        log(f"原位替换 {len([x for x in special_items if x.get('_mode') == 'long_note'])} 处长说明、"
+                _mark(it, "落图失败", str(e), zh)
+        log(f"原位替换 {len([x for x in special_items if x.get('_mode') in ('long_note', 'agg_note')])} 处长说明、"
             f"{len([x for x in special_items if x.get('_mode') == 'title_key'])} 处图签关键内容；"
             f"英文原文字体已移至备份图层 {backup_name}（默认关闭，可打开对照）", 0.9)
 
@@ -657,12 +819,14 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
 
     placed: List[Box] = []
     crossed = 0
+    _vp_rects = viewport_model_rects(doc)
 
     for it in normal_items:
         src_key = (it.get("tr_text") or it["text"])
         zh = (result_map.get(src_key.strip().upper()) or "").strip()
         if not zh or zh.upper() == src_key.strip().upper():
-            qa.skipped += 1
+            qa.skipped += _occ(it)
+            _mark(it, "翻译失败（保留原文）", "模型未返回译文或与原文相同，QA兜底后仍失败", zh)
             continue
 
         grp = by_layout[id(it["layout"])]
@@ -672,7 +836,17 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         obstacles: List[Box] = text_obstacles + line_obstacles
         page_w, page_h = grp["page_w"], grp["page_h"]
         off_x, off_y = grp["offset"]
-        local_box = it["box_local"]
+        local_box = db._shift_box(it["box"], -off_x, -off_y)
+        # 模型空间文字经图纸空间视口打印：落点约束在所属视口的模型范围内，
+        # 避免译文溢进图签或打印范围外（说明文字碎片压标题栏的根源）
+        slot_bounds = None
+        if it.get("layout_name") == "Model" and _vp_rects:
+            cx = (it["box"].x0 + it["box"].x1) / 2.0
+            cy = (it["box"].y_bottom + it["box"].y_top) / 2.0
+            vp = containing_viewport(_vp_rects, cx, cy)
+            if vp is not None:
+                slot_bounds = (vp["x0"] - off_x, vp["y0"] - off_y,
+                               vp["x1"] - off_x, vp["y1"] - off_y)
         # 原条目如已移入备份图层，不再作为常规条目；正常条目都未移动
         natural = it["height"] * cfg["font_height_ratio"]
         mode = cfg["translate_mode"]
@@ -709,8 +883,12 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         crossing = False
         for cand_fs, obs, is_cross in attempts:
             tw = estimate_width(zh, cand_fs)
+            # page_margin 是 PDF 点数尺度（默认 16），DXF 模型单位下字高仅约 4，
+            # 直接套用会禁止视口底边 16 单位内落图，底部房间标签正下方全被拒；
+            # 钳到字号量级，只留防贴边余量
             slot = db.find_slot(local_box, tw, cand_fs, page_w, page_h, obs, placed_grp,
-                                cfg["text_gap"], cfg["page_margin"], prefer=prefer)
+                                cfg["text_gap"], min(cfg["page_margin"], natural),
+                                prefer=prefer, bounds=slot_bounds)
             if slot is not None:
                 fs = cand_fs
                 crossing = is_cross
@@ -719,8 +897,9 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             crossed += 1
 
         if slot is None:
-            qa.no_slot += 1
+            qa.no_slot += _occ(it)
             qa.add_problem(f"无空位放置：{it['text']!r}")
+            _mark(it, "无空位", "原文附近无足够空白（或超出所属视口范围）", zh)
             continue
 
         lx, lbaseline, lbox = slot
@@ -742,8 +921,9 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             })
             new_ent.dxf.insert = (x, baseline)
 
-        qa.translated += 1
-        qa.placed += 1
+        qa.translated += _occ(it)
+        qa.placed += _occ(it)
+        _mark(it, "已落图", _warning_for(src_key.strip()), zh)
 
     try:
         db.fix_broken_materials(doc)
@@ -753,6 +933,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
         log(f"保存失败：{e}")
         qa.add_problem(f"保存失败：{e}")
 
+    _finalize_stats()
     log(qa.text(), 1.0)
     return qa, logs
 

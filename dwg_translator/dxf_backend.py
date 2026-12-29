@@ -650,7 +650,13 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     """
     处理单个 DXF。返回 QA 报告和日志列表。
     模型空间和图纸空间布局都会处理；译文写进各布局的独立图层 CN_TRANSLATION（红色），不改原图元。
+
+    P0 起统一走 dxf_patch 的流水线（预过滤/聚合/逐处落图/统计对齐），
+    避免未挂载补丁时走旧逻辑（重复标注只落第一处等）。下方旧实现保留作参考。
     """
+    from .dxf_patch import process_dxf as _p0_process_dxf
+    return _p0_process_dxf(input_path, output_path, config, progress_cb=progress_cb)
+
     raw_cfg = config if isinstance(config, dict) else {}
     _tb_mode = str(raw_cfg.get("cad_title_block", "skip") or "skip")
     if _tb_mode not in {"skip", "translate"}:
