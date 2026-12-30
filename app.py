@@ -917,7 +917,7 @@ def _render_batch_report(job: dict, key_prefix: str) -> None:
     prices = report.get("prices") or {}
     st.subheader("🧾 每单成本报告（估算）")
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("总张数", f"{s['总张数']}（成功 {s['成功张数']} / 失败 {s['失败张数']}）")
+    c1.metric("总张数", f"{s['总张数']}（成功 {s['成功张数']} / 部分成功 {s.get('部分成功张数', 0)} / 失败 {s['失败张数']}）")
     c2.metric("总 tokens", f"{s['合计tokens']:,}")
     c3.metric("总费用估算", f"¥{s['总费用(元)']:.4f}")
     c4.metric("平均每张费用", f"¥{s['平均每张费用(元)']:.4f}")

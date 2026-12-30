@@ -54,7 +54,8 @@ def test_batch_report_rows_and_reconciliation(tmp_path):
     results, failures = _mock_batch(tmp_path)
     rep = build_batch_report(results, failures, CFG, batch_name="测试单")
     rows, s = rep["rows"], rep["summary"]
-    assert [r["状态"] for r in rows] == ["成功", "成功", "失败"]
+    assert [r["状态"] for r in rows] == ["成功", "部分成功", "失败"]  # 78/80 落图不算成功
+    assert "缺 2 条" in rows[1]["失败原因"]
     # 跳过/预过滤 = 全部-待翻译 + 翻译失败跳过
     assert rows[0]["跳过/预过滤"] == 359 - 160
     assert rows[1]["跳过/预过滤"] == 20 + 2
@@ -66,7 +67,7 @@ def test_batch_report_rows_and_reconciliation(tmp_path):
     for k in ["文本总数", "待翻译", "已落图", "跳过/预过滤", "唯一送模型",
               "API调用次数", "输入tokens", "输出tokens", "合计tokens"]:
         assert s[k] == sum(r[k] for r in rows), k
-    assert s["总张数"] == 3 and s["成功张数"] == 2 and s["失败张数"] == 1
+    assert s["总张数"] == 3 and s["成功张数"] == 1 and s["部分成功张数"] == 1 and s["失败张数"] == 1
     assert s["总费用(元)"] == round(0.0295 + 0.03, 4)
     assert s["总耗时(秒)"] == 57.8
     assert s["平均每张费用(元)"] == round(s["总费用(元)"] / 3, 4)
@@ -120,3 +121,18 @@ def test_empty_and_all_failed_batch():
     assert rep["summary"]["失败张数"] == 1
     assert rep["summary"]["总费用(元)"] == 0
     assert build_batch_report([], [], CFG)["summary"]["平均每张费用(元)"] == 0
+
+
+def test_partial_and_zero_placed_not_reported_as_success(tmp_path):
+    # 回归：74 条只落图 17 条曾被成本报告记为“成功”
+    out = tmp_path / "x.pdf"; out.write_bytes(b"PDF")
+    partial = _result("半成品.pdf", out, all_text=74, total=74, placed=17,
+                      skipped=57, sent=57, elapsed=5.0, usage={})
+    zero = _result("全军覆没.pdf", out, all_text=10, total=10, placed=0,
+                   skipped=10, sent=10, elapsed=5.0, usage={})
+    rep = build_batch_report([partial, zero], [], CFG)
+    assert [r["状态"] for r in rep["rows"]] == ["部分成功", "失败"]
+    assert "缺 57 条" in rep["rows"][0]["失败原因"]
+    s = rep["summary"]
+    assert (s["成功张数"], s["部分成功张数"], s["失败张数"]) == (0, 1, 1)
+    assert "部分成功 1" in report_to_csv(rep)

@@ -81,13 +81,28 @@ def file_row(result: dict, prices: dict) -> dict:
         sent_unique = _int(getattr(qa, "unique", 0))
     cost = usage.get("cost_rmb")
     cost = _float(cost) if cost is not None else estimate_cost_rmb(usage, prices)
+    placed = _int(getattr(qa, "placed", 0))
+    reasons = list(result.get("format_errors") or [])
+    # 状态如实反映落图完整度：待翻译未全部落图不能记“成功”
+    # （曾出现 74 条只落图 17 条仍记成功的误报，报价/交付对账会被误导）。
+    if to_translate > 0 and placed <= 0:
+        status = "失败"
+        reasons.append(f"待翻译 {to_translate} 条，0 条落图")
+    elif placed < to_translate:
+        status = "部分成功"
+        reasons.append(f"待翻译 {to_translate} 条，仅落图 {placed} 条，"
+                       f"缺 {to_translate - placed} 条")
+    elif reasons:
+        status = "部分成功"
+    else:
+        status = "成功"
     return {
         "文件名": result.get("name", ""),
-        "状态": "成功",
-        "失败原因": "；".join(result.get("format_errors") or []),
+        "状态": status,
+        "失败原因": "；".join(reasons),
         "文本总数": total_text,
         "待翻译": to_translate,
-        "已落图": _int(getattr(qa, "placed", 0)),
+        "已落图": placed,
         "跳过/预过滤": skipped,
         "无空位": _int(getattr(qa, "no_slot", 0)),
         "唯一送模型": _int(sent_unique),
@@ -126,10 +141,12 @@ def build_batch_report(results: List[dict], failures: List[dict],
     total_elapsed = round(sum(_float(r["耗时(秒)"]) for r in rows), 1)
     n = len(rows)
     ok = sum(1 for r in rows if r["状态"] == "成功")
+    partial = sum(1 for r in rows if r["状态"] == "部分成功")
     summary.update({
         "总张数": n,
         "成功张数": ok,
-        "失败张数": n - ok,
+        "部分成功张数": partial,
+        "失败张数": n - ok - partial,
         "总费用(元)": total_cost,
         "总耗时(秒)": total_elapsed,
         "平均每张费用(元)": round(total_cost / n, 4) if n else 0.0,
@@ -169,6 +186,7 @@ def report_to_csv(report: dict) -> str:
         w.writerow([r.get(k, "") for k in REPORT_COLUMNS])
     w.writerow([])
     w.writerow(["汇总", f"共 {s.get('总张数', 0)} 张（成功 {s.get('成功张数', 0)} / "
+                         f"部分成功 {s.get('部分成功张数', 0)} / "
                          f"失败 {s.get('失败张数', 0)}）"])
     for k in _SUM_KEYS:
         w.writerow([k, s.get(k, 0)])
