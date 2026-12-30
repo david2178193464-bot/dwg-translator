@@ -329,7 +329,8 @@ def estimate_width(text: str, height: float) -> float:
 # ----------------------------------------------------------------------
 # 数字占位符保护（移植自 ru 项目 engine/tm.py）
 # ----------------------------------------------------------------------
-_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+# 前导小数点必须进占位符：「.90 x 2.50m」曾因点在占位符外被模型丢掉译成 90
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9])\.\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*")
 _PH_RE = re.compile(r"⟨(\d+)⟩")
 
 
@@ -397,7 +398,14 @@ def strip_stray_latin(zh: str, src: str) -> str:
 
 def extra_numbers(zh: str, src: str) -> List[str]:
     """译文里出现了原文没有的数字（模型擅自加数字），返回多余数字列表。"""
-    allowed = {n.replace(",", ".") for n in _NUM_RE.findall(src or "")}
+    allowed = set()
+    for n in _NUM_RE.findall(src or ""):
+        n = n.replace(",", ".")
+        allowed.add(n)
+        if n.startswith("."):
+            allowed.add("0" + n)  # .90 译成 0.90 是合理写法
+        elif n.startswith("0."):
+            allowed.add(n[1:])
     # 原文的英文数词（TWO NOS. / ONE BAR）翻成 "2 个 / 1 根" 是合理数字，不算擅加
     for w in re.findall(r"[A-Za-z]+", (src or "").lower()):
         if w in _EN_NUM_WORDS:

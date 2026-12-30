@@ -61,6 +61,16 @@ def process_file(input_path: str, output_path: str, config: dict, progress_cb=No
     return qa, logs
 
 
+def _copy_verified(src: str, dst: str) -> str:
+    """拷贝并校验大小一致；大 DXF（>100MB）拷贝曾被截断成前缀文件，
+    后续 ezdxf 报 missing ENDSEC。大小对不上重试一次，仍对不上报错。"""
+    for _ in range(2):
+        shutil.copy(src, dst)
+        if os.path.getsize(dst) == os.path.getsize(src):
+            return dst
+    raise IOError(f"DXF 拷贝不完整：{src} -> {dst}")
+
+
 # ----------------------------------------------------------------------
 # DWG → DXF：多引擎探测（ODA File Converter / LibreDWG dwg2dxf / AutoCAD accoreconsole）
 # ----------------------------------------------------------------------
@@ -318,7 +328,7 @@ def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "", progress=None) -> str:
             if dxf:
                 if out_dir:
                     dst = os.path.join(out_dir, os.path.basename(dxf))
-                    shutil.copy(dxf, dst)
+                    _copy_verified(dxf, dst)
                     return dst
                 return dxf
             errors.append("ODA File Converter 没有产出 DXF（DWG 版本过高或损坏）")
@@ -340,7 +350,7 @@ def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "", progress=None) -> str:
             if dxf:
                 if out_dir:
                     dst = os.path.join(out_dir, os.path.basename(dxf))
-                    shutil.copy(dxf, dst)
+                    _copy_verified(dxf, dst)
                     return dst
                 return dxf
             errors.append("LibreDWG dwg2dxf 没有产出 DXF")
@@ -354,7 +364,7 @@ def convert_dwg_to_dxf(dwg_path: str, out_dir: str = "", progress=None) -> str:
             if dxf:
                 if out_dir:
                     dst = os.path.join(out_dir, os.path.basename(dxf))
-                    shutil.copy(dxf, dst)
+                    _copy_verified(dxf, dst)
                     return dst
                 return dxf
             errors.append("AutoCAD accoreconsole 没有产出 DXF")

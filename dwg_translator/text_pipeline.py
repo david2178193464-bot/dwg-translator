@@ -24,9 +24,12 @@ from .core import Box, clean_dxf_text, strip_drawing_codes
 _ABBR_GENERAL: Dict[str, str] = {
     "TYP": "典型", "NC": "常闭", "NO": "常开",
     "ADA": "无障碍", "BOH": "后勤区", "LV": "低压", "HV": "高压",
-    "MCC": "马达控制中心", "IDF": "中间配线架", "MDF": "主配线架",
+    "MCC": "电动机控制中心", "IDF": "弱电配线间", "MDF": "主配线间",
     "J.C": "清洁间", "JC": "清洁间", "WC": "卫生间",
+    # 楼梯方向标记（真实图纸建筑平面实测：DN/UP 被当人名缩写跳过）
+    "UP": "上行", "DN": "下行",
     "GENERAL NOTES": "总说明", "KEYPLAN": "索引图",
+    "EXIT": "安全出口", "LEGEND": "图例", "NOTES": "说明",
     "MALE LOCKER": "男更衣室", "FEMALE LOCKER": "女更衣室",
     "JANITOR CLOSET": "清洁间",
     # FOH=前场；FEC 是项目专名，保留不展开（历史误译「家庭娱乐中心」）
@@ -115,8 +118,18 @@ def deterministic_translation(text: str, profession: str = "") -> Optional[str]:
     abbr = abbreviations_for_profession(profession)
     up = s.upper().rstrip(":：").strip()
 
+    # 参见图号：图号必须原样保留（真实图纸平面实测 REFER TO SHEET-XX-DWG-00000
+    # 被剥成 REFER TO 后译成「参见」，图号在译文中丢失）
+    m_ref = re.match(
+        r"^(?:REFER\s+TO|SEE|REF\.?)\s+(?:SHEET|DWG|DRAWING|DETAIL)?[-\s]*"
+        r"([A-Z0-9][A-Z0-9\-/]*\d[A-Z0-9\-/]*)$", up)
+    if m_ref:
+        return f"参见 {m_ref.group(1)}"
+
     if up in abbr and " " in up:  # 固定短语（GENERAL NOTES / MALE LOCKER…）
         return abbr[up]
+    if up.rstrip(".") in abbr and "." in up:  # J.C. → J.C
+        return abbr[up.rstrip(".")]
 
     m = _DIM_ABBR_RE.match(up)
     if m and m.group(3) in abbr:
@@ -239,6 +252,36 @@ def sanitize_glossary(glossary: Optional[Dict], profession: str = "") -> Dict[st
     return out
 
 
+def is_schedule_layer(layer: str) -> bool:
+    """表格/明细表图层。注意 SCHED（Z-000-P_SCHED）不含 SCHD 子串，
+    真实图纸饰面图实测 ISSUED FOR CONSTRUCTION 在 SCHED 图层被右侧图框误跳。"""
+    up = (layer or "").upper()
+    return any(k in up for k in ("SCHD", "SCHED", "SCHEDULE", "TABLE"))
+
+
+def is_right_zone_content(text: str, layer: str) -> bool:
+    """右侧 30% 区域里属于图纸内容、不得按图签跳过的文字：
+    表格图层、说明/图例图层、说明标题、成句的说明行。
+    真实图纸电气图实测：整块总说明（64 行）排在 Layout1 右侧被整块误跳，
+    只翻了图例 23 处。图签图层（TTLB/TITLE）上的长版权句不豁免。"""
+    up_layer = (layer or "").upper()
+    if is_schedule_layer(up_layer):
+        return True
+    if any(k in up_layer for k in ("TTLB", "TITLE")):
+        return False
+    if any(k in up_layer for k in ("NOTE", "LEGEND")):
+        return True
+    s = clean_dxf_text(text or "").strip()
+    if re.match(r"^(?:GENERAL\s+)?NOTES?\s*:?$", s, re.IGNORECASE):
+        return True
+    if re.match(r"^LEGENDS?\s*:?$", s, re.IGNORECASE):
+        return True
+    # 成句说明行：够长且词数多（图签里的公司名/地址/字段标签都短）
+    if len(s) >= 38 and len(s.split()) >= 5:
+        return True
+    return False
+
+
 # ----------------------------------------------------------------------
 # 多行碎片聚合：相邻对齐的上下行合并为完整短语/段落
 # ----------------------------------------------------------------------
@@ -342,6 +385,22 @@ def _can_stack(upper: dict, lower: dict,
     if re.match(r"^\d+[.)]\s", lt):
         return False
     if has_numbering_marker(lower, markers):
+        return False
+    # 表格/面积表（SCHD/SCHED 图层）：逐格翻译，禁止跨行聚合（真实图纸平面实测：
+    # 面积表整列被聚合成「BOH 后勤区×14」「层00…总计」巨型译文）
+    if is_schedule_layer(upper.get("layer") or ""):
+        return False
+    # 相邻两行完全相同 = 表格重复行，不是同一短语的上下行
+    if ut0 and ut0.upper() == lt.upper():
+        return False
+    # 楼层编号行（00 GROUND LEVEL / 01 FIRST LEVEL）是表格行，逐行断开
+    if re.match(r"^\d{1,3}[A-Z]?\s+[A-Z]", ut0) and \
+            re.match(r"^\d{1,3}[A-Z]?\s+[A-Z]", lt):
+        return False
+    # 上行已是完整设备规格（名称+W×D×H 尺寸），下行是下一台设备名称：
+    # 断开，避免设备清单整列聚合成一段（真实图纸 GFL 游乐设备标注实测）
+    if re.search(r"W\d+\s*[xX×]\s*D\d+", ut0) and \
+            not lt.startswith("(") and len(lt.split()) >= 2:
         return False
     return True
 

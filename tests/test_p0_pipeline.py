@@ -247,9 +247,10 @@ def test_sample_regression(tmp_path, monkeypatch):
     assert len(table) == 359
     assert sum(stats.values()) == 359
     # 旧版：117 条送翻译、74 处落图；新版逐处落图 + 预过滤/聚合
-    assert qa.placed == 160
-    assert qa.unique == 63
-    assert stats.get("跳过（右侧图框）") == 41
+    # 2026-12-30 真实图纸平面练习：SCHD 表格层豁免右侧图框跳过，多翻 2 处
+    assert qa.placed == 162
+    assert qa.unique == 65
+    assert stats.get("跳过（右侧图框）") == 40
     # 重复标注逐处落图：STORAGE 两处都已落图
     storage = [r for r in table if r["原文"] == "STORAGE"]
     assert len(storage) == 2 and all(r["状态"] == "已落图" for r in storage)

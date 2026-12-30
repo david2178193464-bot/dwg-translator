@@ -35,6 +35,7 @@ from dwg_translator.ux_helpers import (
     existing_queue,
 )
 from dwg_translator.glossary_filter import format_rejection_summary
+from dwg_translator.batch_report import build_batch_report, build_batch_zip, report_to_csv
 from dwg_translator.preview import bar_chart
 from dwg_translator import pdf_patch
 pdf_patch.apply()
@@ -847,6 +848,7 @@ run_config = {
     "output_formats": out_formats or ["DXF"],
     "price_input_per_m": cfg_default["price_input_per_m"],
     "price_output_per_m": cfg_default["price_output_per_m"],
+    "price_cached_input_per_m": cfg_default.get("price_cached_input_per_m", 0),
     "skip_layers": {x.strip().upper() for x in (skip_text or "").splitlines() if x.strip()},
     "glossary": glossary,
     "cache_path": CACHE_PATH,
@@ -869,6 +871,7 @@ file_cfg = {
     "concurrency": file_conc,
     "price_input_per_m": cfg_default["price_input_per_m"],
     "price_output_per_m": cfg_default["price_output_per_m"],
+    "price_cached_input_per_m": cfg_default.get("price_cached_input_per_m", 0),
     "glossary": file_glossary,
     "cache_path": FILE_CACHE_PATH,
     "output_suffix": "_译文",
@@ -879,6 +882,60 @@ class _StopTranslation(Exception):
     """用户点击「停止翻译」时抛出，用于中断当前任务。"""
 
 
+def _finalize_batch(job: dict, cfg: dict, zip_prefix: str) -> None:
+    """一单收尾：生成每单成本报告，并打包 ZIP（译文+对照表+报告 CSV）。
+
+    单张失败不拖垮整批：失败明细进报告行。只要有结果或失败记录就生成
+    报告；有译文文件就打包（不再要求凑满 ZIP_MIN_FILES 个）。
+    """
+    try:
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        report = build_batch_report(
+            job.get("results") or [], job.get("failures") or [], cfg,
+            batch_name=f"{zip_prefix}_{stamp}", stopped=bool(job.get("stopped")))
+        job["batch_report"] = report
+        job["report_csv_name"] = f"每单成本报告_{stamp}.csv"
+        has_outputs = any(
+            os.path.isfile(o.get("path", ""))
+            for r in (job.get("results") or []) for o in (r.get("outputs") or []))
+        if has_outputs and not job.get("stop"):
+            os.makedirs(RUN_DIR, exist_ok=True)
+            zip_path = os.path.join(RUN_DIR, f"{zip_prefix}_{stamp}.zip")
+            build_batch_zip(zip_path, job.get("results") or [], report,
+                            report_name=job["report_csv_name"])
+            job["zip_path"] = zip_path
+    except Exception as e:  # noqa: BLE001
+        job["error"] += f"生成成本报告/打包失败：{e}\n"
+
+
+def _render_batch_report(job: dict, key_prefix: str) -> None:
+    """结果页顶部：每单成本报告汇总 + 逐张表 + CSV 下载。"""
+    report = job.get("batch_report")
+    if not report or not report.get("rows"):
+        return
+    s = report["summary"]
+    prices = report.get("prices") or {}
+    st.subheader("🧾 每单成本报告（估算）")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("总张数", f"{s['总张数']}（成功 {s['成功张数']} / 失败 {s['失败张数']}）")
+    c2.metric("总 tokens", f"{s['合计tokens']:,}")
+    c3.metric("总费用估算", f"¥{s['总费用(元)']:.4f}")
+    c4.metric("平均每张费用", f"¥{s['平均每张费用(元)']:.4f}")
+    c5.metric("总耗时", f"{s['总耗时(秒)']} 秒")
+    st.caption(
+        f"单价（元/百万 tokens）：输入 {prices.get('price_input_per_m', 0)} / "
+        f"缓存命中 {prices.get('price_cached_input_per_m', 0)} / "
+        f"输出 {prices.get('price_output_per_m', 0)}；"
+        "费用为估算，不含免费额度与优惠，以火山方舟账单为准。")
+    st.dataframe(report["rows"], width='stretch')
+    st.download_button(
+        "⬇️ 下载每单成本报告 CSV",
+        report_to_csv(report).encode("utf-8-sig"),
+        file_name=job.get("report_csv_name") or "每单成本报告.csv",
+        mime="text/csv", key=f"{key_prefix}_report_csv_dl",
+    )
+
+
 # ======================================================================
 # 图纸翻译后台任务
 # ======================================================================
@@ -887,9 +944,11 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
     glossary_filtered_all = []
     shared = dict(job.get("shared_gloss") or {})
     total_n = max(1, len(job["queue"]))
+    job.setdefault("failures", [])
     for i, item in enumerate(job["queue"]):
         fname = item["name"]
         src_path = item["path"]
+        _file_t0 = time.time()
         base = i / total_n
         span = 1.0 / total_n
         _dwg_tmp_dir = None
@@ -1076,6 +1135,8 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
             break
         except Exception as e:  # noqa: BLE001
             job["error"] += f"{fname} 处理失败：{e}\n"
+            job["failures"].append({"name": fname, "error": str(e),
+                                    "elapsed": round(time.time() - _file_t0, 1)})
         finally:
             if _dwg_tmp_dir:
                 try:
@@ -1084,22 +1145,7 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
                     pass
         job["done_n"] = i + 1
 
-    res_paths = []
-    for _r in job["results"]:
-        for _o in (_r.get("outputs") or []):
-            _p = _o.get("path", "")
-            if _p and os.path.isfile(_p):
-                res_paths.append(_p)
-    if len(res_paths) >= ZIP_MIN_FILES and not job.get("stop"):
-        try:
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            zip_path = os.path.join(RUN_DIR, f"翻译结果_{stamp}.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for p in res_paths:
-                    zf.write(p, arcname=os.path.basename(p))
-            job["zip_path"] = zip_path
-        except Exception:
-            job["zip_path"] = None
+    _finalize_batch(job, cfg, "翻译结果")
 
     if new_terms_all and not job.get("stop") and job.get("share_glossary", True):
         _save_shared_glossary_locally(shared)
@@ -1115,9 +1161,11 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
 def _file_worker(job: dict, cfg: dict, target_lang: str) -> None:
     total_n = max(1, len(job["queue"]))
     suffix = cfg.get("output_suffix", "_译文")
+    job.setdefault("failures", [])
     for i, item in enumerate(job["queue"]):
         fname = item["name"]
         src_path = item["path"]
+        _file_t0 = time.time()
         base, span = i / total_n, 1.0 / total_n
         try:
             if job.get("stop"):
@@ -1190,20 +1238,11 @@ def _file_worker(job: dict, cfg: dict, target_lang: str) -> None:
             break
         except Exception as e:  # noqa: BLE001
             job["error"] += f"{fname} 处理失败：{e}\n"
+            job["failures"].append({"name": fname, "error": str(e),
+                                    "elapsed": round(time.time() - _file_t0, 1)})
         job["done_n"] = i + 1
 
-    res_paths = [o["path"] for r in job["results"] for o in (r.get("outputs") or [])
-                 if o.get("path") and os.path.isfile(o["path"])]
-    if len(res_paths) >= ZIP_MIN_FILES and not job.get("stop"):
-        try:
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            zip_path = os.path.join(RUN_DIR, f"文件翻译结果_{stamp}.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for p in res_paths:
-                    zf.write(p, arcname=os.path.basename(p))
-            job["zip_path"] = zip_path
-        except Exception:
-            job["zip_path"] = None
+    _finalize_batch(job, cfg, "文件翻译结果")
     job["done"] = True
 
 
@@ -1497,7 +1536,12 @@ with tab_run:
         if job_running:
             if st.button("🛑 停止翻译", type="secondary"):
                 job["stop"] = True
-            st.info(f"翻译进行中：{job.get('msg', '')}")
+            st.info(f"批量翻译进行中：{job.get('msg', '')}")
+            _qn = len(job.get("queue") or [])
+            st.caption(
+                f"本单共 {_qn} 张，已处理 {job.get('done_n', 0)}/{_qn}，"
+                f"成功 {len(job.get('results') or [])}，"
+                f"失败 {len(job.get('failures') or [])}（单张失败不影响其余图纸）")
             st.progress(min(1.0, max(0.0, float(job.get("progress", 0.0)))))
             with st.expander("实时日志", expanded=True):
                 st.code(job.get("msg", ""))
@@ -1571,7 +1615,8 @@ with tab_run:
             if job.get("stopped"):
                 st.warning("已停止翻译（已完成的文件结果仍可下载）")
             results = job.get("results") or []
-            if job.get("done") and results:
+            if job.get("done") and (results or job.get("failures")):
+                _render_batch_report(job, "dw")
                 if job.get("zip_path") and os.path.isfile(job["zip_path"]):
                     with open(job["zip_path"], "rb") as f:
                         st.download_button(
@@ -1580,150 +1625,153 @@ with tab_run:
                             mime="application/zip", type="primary",
                         )
 
-                names = [f"{i + 1}. {r['name']}" for i, r in enumerate(results)]
-                pick = st.radio("选择要查看/下载的文件", names, index=0, horizontal=True,
-                                key=f"pick_{len(results)}")
-                idx = names.index(pick) if pick in names else 0
-                res = results[idx]
-                qa = res["qa"]
-                st.subheader(f"结果：{res['name']}（耗时 {res['elapsed']} 秒）")
-                c1, c2, c3, c4, c5, c6 = st.columns(6)
-                c1.metric("待翻译", qa.total)
-                c2.metric("去重唯一文本", qa.unique)
-                c3.metric("已翻译", qa.translated)
-                c4.metric("已落图", qa.placed)
-                c5.metric("无空位", qa.no_slot)
-                c6.metric("问题条数", len(qa.problems))
+                if not results:
+                    st.error("本批全部失败，失败原因见上方成本报告表")
+                if results:
+                    names = [f"{i + 1}. {r['name']}" for i, r in enumerate(results)]
+                    pick = st.radio("选择要查看/下载的文件", names, index=0, horizontal=True,
+                                    key=f"pick_{len(results)}")
+                    idx = names.index(pick) if pick in names else 0
+                    res = results[idx]
+                    qa = res["qa"]
+                    st.subheader(f"结果：{res['name']}（耗时 {res['elapsed']} 秒）")
+                    c1, c2, c3, c4, c5, c6 = st.columns(6)
+                    c1.metric("待翻译", qa.total)
+                    c2.metric("去重唯一文本", qa.unique)
+                    c3.metric("已翻译", qa.translated)
+                    c4.metric("已落图", qa.placed)
+                    c5.metric("无空位", qa.no_slot)
+                    c6.metric("问题条数", len(qa.problems))
 
-                _usg = qa.extra.get("usage") or {}
-                if _usg:
-                    st.info(
-                        f"本次消耗 tokens：输入 {_usg.get('prompt_tokens', 0):,} / "
-                        f"输出 {_usg.get('completion_tokens', 0):,} / "
-                        f"合计 {_usg.get('total_tokens', 0):,}（API 调用 {_usg.get('api_calls', 0)} 次）；"
-                        f"估算费用约 ¥{_usg.get('cost_rmb', 0):.4f}"
-                    )
-
-                # 视觉审核小 Agent 结果
-                rv = res.get("review")
-                if rv:
-                    st.markdown("### 👁 视觉审核小 Agent")
-                    st.caption("说明：不调用本机 CAD。审核流程 = 程序内置渲染器生成预览图 + DXF 几何检测（重叠/越界/真乱码）+ 视觉模型看版面；"
-                               "预览用程序字体，和 AutoCAD 字体显示可能有差异，CAD 里显示正常就说明翻译没问题。"
-                               "自动微调只修几何检测确认的译文重叠/越界，不会因为预览字体外观去改译文。")
-                    rc1, rc2, rc3 = st.columns(3)
-                    if rv.get("score") is not None:
-                        rc1.metric("版面评分", f"{rv['score']} / 100")
-                    else:
-                        rc1.metric("版面评分", "—")
-                    rc2.metric("发现问题", len(rv.get("issues") or []))
-                    rc3.metric("自动微调修复", f"{rv.get('fixed', 0)} 处")
-                    if rv.get("summary"):
-                        st.success(f"审核总评：{rv['summary']}")
-                    _r_issues = rv.get("issues") or []
-                    if _r_issues:
-                        sev_cn = {"high": "🔴 严重", "medium": "🟠 中等", "low": "🟡 轻微"}
-                        lines = []
-                        for k, it in enumerate(_r_issues[:15], 1):
-                            sev = sev_cn.get(it.get("severity", "low"), "🟡 轻微")
-                            loc = f"（{it.get('location')}）" if it.get("location") else ""
-                            sug = f" → 建议：{it['suggestion']}" if it.get("suggestion") else ""
-                            lines.append(f"{k}. {sev}{loc} {it.get('description', '')}{sug}")
-                        st.markdown("**审核问题清单**")
-                        st.write("\n".join(lines))
-                    else:
-                        st.info("视觉审核未发现明显版面问题。")
-                    if rv.get("fixed"):
-                        with st.expander(f"自动微调详情（{rv['fixed']} 处）"):
-                            st.write("\n".join(f"- {x}" for x in (rv.get("fix_log") or [])[:50]))
-                    img_cols = []
-                    if rv.get("after_png") and os.path.isfile(rv["after_png"]):
-                        st.markdown("**自动修复后的译文预览**")
-                        st.image(rv["after_png"], width='stretch')
-                    elif rv.get("before_png") and os.path.isfile(rv["before_png"]):
-                        st.markdown("**审核预览**")
-                        st.image(rv["before_png"], width='stretch')
-                    if rv.get("annotated_png") and os.path.isfile(rv["annotated_png"]):
-                        st.markdown("**问题位置标注图（红框编号对应问题清单）**")
-                        st.image(rv["annotated_png"], width='stretch')
-                    with st.expander("视觉审核日志"):
-                        st.code("\n".join(rv.get("logs") or []))
-
-                if res.get("compare_png") and os.path.isfile(res["compare_png"]):
-                    st.markdown("**原图 vs 译文图（左侧原文，右侧红色为新增译文）**")
-                    st.image(res["compare_png"], width='stretch')
-                if res.get("chart_png") and os.path.isfile(res["chart_png"]):
-                    st.markdown("**本次翻译数据统计**")
-                    st.image(res["chart_png"], width=800)
-                if qa.problems:
-                    st.markdown("**问题清单（待人工复核）**")
-                    st.write("\n".join(f"- {p}" for p in qa.problems))
-                if qa.extra.get("missed_total"):
-                    st.warning(f"有 {qa.extra['missed_total']} 处没落译文（下面红框就是漏翻位置，方便人工复核）")
-                    for _mp in qa.extra.get("missed_overview", []):
-                        if os.path.isfile(_mp):
-                            st.image(_mp, width='stretch')
-                    for _c in qa.extra.get("missed_crops", [])[:6]:
-                        if os.path.isfile(_c.get("path", "")):
-                            st.image(_c["path"], caption=_c.get("text", ""), width=600)
-                _filtered = res.get("glossary_filtered") or []
-                if res.get("new_terms") or _filtered:
-                    _ftxt = format_rejection_summary(_filtered)
-                    with st.expander(
-                            f"共享词库：入库 {len(res.get('new_terms') or {})} 条通用术语"
-                            + (f"，防外泄{_ftxt}" if _ftxt else "")
-                            + "（下一次翻译自动生效）"):
-                        if res.get("new_terms"):
-                            st.write("\n".join(
-                                f"- {k} = {v}" for k, v in res["new_terms"].items()))
-                        if _filtered:
-                            st.caption("以下词条像客户专属信息，已自动过滤、未入库：")
-                            st.write("\n".join(
-                                f"- {r['src']}（{r['reason']}）" for r in _filtered[:30]))
-                    if job.get("gh_synced"):
-                        st.caption("本次新增通用术语已写回 GitHub 共享词库，全公司下次打开都能复用省 token")
-                    elif res.get("new_terms"):
-                        st.caption("想让全公司共享新增术语：在 Streamlit Secrets 里配置 GITHUB_TOKEN 即可自动写回仓库")
-                with st.expander("处理日志"):
-                    st.code("\n".join(res["logs"]))
-
-                _table = qa.extra.get("translation_table") or []
-                if _table:
-                    _stats = qa.extra.get("stats") or {}
-                    with st.expander(f"原文 → 译文对照表（含跳过清单，共 {len(_table)} 处）"):
-                        if _stats:
-                            st.caption("统计对齐：" + " + ".join(
-                                f"{k} {v}" for k, v in sorted(
-                                    _stats.items(), key=lambda kv: -kv[1])))
-                        st.dataframe(_table, width='stretch', height=360)
-                        st.download_button(
-                            "⬇️ 下载对照表 CSV（含跳过原因）",
-                            rows_to_csv(_table).encode("utf-8-sig"),
-                            file_name=f"{os.path.splitext(res['name'])[0]}_对照表.csv",
-                            mime="text/csv", key=f"dl_table_{idx}_{len(results)}",
+                    _usg = qa.extra.get("usage") or {}
+                    if _usg:
+                        st.info(
+                            f"本次消耗 tokens：输入 {_usg.get('prompt_tokens', 0):,} / "
+                            f"输出 {_usg.get('completion_tokens', 0):,} / "
+                            f"合计 {_usg.get('total_tokens', 0):,}（API 调用 {_usg.get('api_calls', 0)} 次）；"
+                            f"估算费用约 ¥{_usg.get('cost_rmb', 0):.4f}"
                         )
 
-                st.markdown("**下载译文**")
-                for i, r in enumerate(results):
-                    outs = r.get("outputs") or []
-                    if not outs and r.get("out_path"):
-                        outs = [{"fmt": os.path.splitext(r["out_path"])[1].lstrip(".").upper(),
-                                 "path": r["out_path"]}]
-                    for j, o in enumerate(outs):
-                        p = o.get("path", "")
-                        if not p or not os.path.isfile(p):
-                            continue
-                        fmt = str(o.get("fmt") or "").upper()
-                        mime = {"PDF": "application/pdf", "DWG": "application/acad",
-                                "DXF": "application/dxf"}.get(fmt, "application/octet-stream")
-                        with open(p, "rb") as f:
+                    # 视觉审核小 Agent 结果
+                    rv = res.get("review")
+                    if rv:
+                        st.markdown("### 👁 视觉审核小 Agent")
+                        st.caption("说明：不调用本机 CAD。审核流程 = 程序内置渲染器生成预览图 + DXF 几何检测（重叠/越界/真乱码）+ 视觉模型看版面；"
+                                   "预览用程序字体，和 AutoCAD 字体显示可能有差异，CAD 里显示正常就说明翻译没问题。"
+                                   "自动微调只修几何检测确认的译文重叠/越界，不会因为预览字体外观去改译文。")
+                        rc1, rc2, rc3 = st.columns(3)
+                        if rv.get("score") is not None:
+                            rc1.metric("版面评分", f"{rv['score']} / 100")
+                        else:
+                            rc1.metric("版面评分", "—")
+                        rc2.metric("发现问题", len(rv.get("issues") or []))
+                        rc3.metric("自动微调修复", f"{rv.get('fixed', 0)} 处")
+                        if rv.get("summary"):
+                            st.success(f"审核总评：{rv['summary']}")
+                        _r_issues = rv.get("issues") or []
+                        if _r_issues:
+                            sev_cn = {"high": "🔴 严重", "medium": "🟠 中等", "low": "🟡 轻微"}
+                            lines = []
+                            for k, it in enumerate(_r_issues[:15], 1):
+                                sev = sev_cn.get(it.get("severity", "low"), "🟡 轻微")
+                                loc = f"（{it.get('location')}）" if it.get("location") else ""
+                                sug = f" → 建议：{it['suggestion']}" if it.get("suggestion") else ""
+                                lines.append(f"{k}. {sev}{loc} {it.get('description', '')}{sug}")
+                            st.markdown("**审核问题清单**")
+                            st.write("\n".join(lines))
+                        else:
+                            st.info("视觉审核未发现明显版面问题。")
+                        if rv.get("fixed"):
+                            with st.expander(f"自动微调详情（{rv['fixed']} 处）"):
+                                st.write("\n".join(f"- {x}" for x in (rv.get("fix_log") or [])[:50]))
+                        img_cols = []
+                        if rv.get("after_png") and os.path.isfile(rv["after_png"]):
+                            st.markdown("**自动修复后的译文预览**")
+                            st.image(rv["after_png"], width='stretch')
+                        elif rv.get("before_png") and os.path.isfile(rv["before_png"]):
+                            st.markdown("**审核预览**")
+                            st.image(rv["before_png"], width='stretch')
+                        if rv.get("annotated_png") and os.path.isfile(rv["annotated_png"]):
+                            st.markdown("**问题位置标注图（红框编号对应问题清单）**")
+                            st.image(rv["annotated_png"], width='stretch')
+                        with st.expander("视觉审核日志"):
+                            st.code("\n".join(rv.get("logs") or []))
+
+                    if res.get("compare_png") and os.path.isfile(res["compare_png"]):
+                        st.markdown("**原图 vs 译文图（左侧原文，右侧红色为新增译文）**")
+                        st.image(res["compare_png"], width='stretch')
+                    if res.get("chart_png") and os.path.isfile(res["chart_png"]):
+                        st.markdown("**本次翻译数据统计**")
+                        st.image(res["chart_png"], width=800)
+                    if qa.problems:
+                        st.markdown("**问题清单（待人工复核）**")
+                        st.write("\n".join(f"- {p}" for p in qa.problems))
+                    if qa.extra.get("missed_total"):
+                        st.warning(f"有 {qa.extra['missed_total']} 处没落译文（下面红框就是漏翻位置，方便人工复核）")
+                        for _mp in qa.extra.get("missed_overview", []):
+                            if os.path.isfile(_mp):
+                                st.image(_mp, width='stretch')
+                        for _c in qa.extra.get("missed_crops", [])[:6]:
+                            if os.path.isfile(_c.get("path", "")):
+                                st.image(_c["path"], caption=_c.get("text", ""), width=600)
+                    _filtered = res.get("glossary_filtered") or []
+                    if res.get("new_terms") or _filtered:
+                        _ftxt = format_rejection_summary(_filtered)
+                        with st.expander(
+                                f"共享词库：入库 {len(res.get('new_terms') or {})} 条通用术语"
+                                + (f"，防外泄{_ftxt}" if _ftxt else "")
+                                + "（下一次翻译自动生效）"):
+                            if res.get("new_terms"):
+                                st.write("\n".join(
+                                    f"- {k} = {v}" for k, v in res["new_terms"].items()))
+                            if _filtered:
+                                st.caption("以下词条像客户专属信息，已自动过滤、未入库：")
+                                st.write("\n".join(
+                                    f"- {r['src']}（{r['reason']}）" for r in _filtered[:30]))
+                        if job.get("gh_synced"):
+                            st.caption("本次新增通用术语已写回 GitHub 共享词库，全公司下次打开都能复用省 token")
+                        elif res.get("new_terms"):
+                            st.caption("想让全公司共享新增术语：在 Streamlit Secrets 里配置 GITHUB_TOKEN 即可自动写回仓库")
+                    with st.expander("处理日志"):
+                        st.code("\n".join(res["logs"]))
+
+                    _table = qa.extra.get("translation_table") or []
+                    if _table:
+                        _stats = qa.extra.get("stats") or {}
+                        with st.expander(f"原文 → 译文对照表（含跳过清单，共 {len(_table)} 处）"):
+                            if _stats:
+                                st.caption("统计对齐：" + " + ".join(
+                                    f"{k} {v}" for k, v in sorted(
+                                        _stats.items(), key=lambda kv: -kv[1])))
+                            st.dataframe(_table, width='stretch', height=360)
                             st.download_button(
-                                f"⬇️ 下载：{r['name']}（{fmt} 翻译版）", f.read(),
-                                file_name=os.path.basename(p), mime=mime,
-                                key=f"dl_{i}_{j}_{len(results)}",
+                                "⬇️ 下载对照表 CSV（含跳过原因）",
+                                rows_to_csv(_table).encode("utf-8-sig"),
+                                file_name=f"{os.path.splitext(res['name'])[0]}_对照表.csv",
+                                mime="text/csv", key=f"dl_table_{idx}_{len(results)}",
                             )
-                    for _fe in (r.get("format_errors") or []):
-                        st.warning(_fe)
+
+                    st.markdown("**下载译文**")
+                    for i, r in enumerate(results):
+                        outs = r.get("outputs") or []
+                        if not outs and r.get("out_path"):
+                            outs = [{"fmt": os.path.splitext(r["out_path"])[1].lstrip(".").upper(),
+                                     "path": r["out_path"]}]
+                        for j, o in enumerate(outs):
+                            p = o.get("path", "")
+                            if not p or not os.path.isfile(p):
+                                continue
+                            fmt = str(o.get("fmt") or "").upper()
+                            mime = {"PDF": "application/pdf", "DWG": "application/acad",
+                                    "DXF": "application/dxf"}.get(fmt, "application/octet-stream")
+                            with open(p, "rb") as f:
+                                st.download_button(
+                                    f"⬇️ 下载：{r['name']}（{fmt} 翻译版）", f.read(),
+                                    file_name=os.path.basename(p), mime=mime,
+                                    key=f"dl_{i}_{j}_{len(results)}",
+                                )
+                        for _fe in (r.get("format_errors") or []):
+                            st.warning(_fe)
 
     else:
         # ==============================================================
@@ -1789,7 +1837,8 @@ with tab_run:
             if fjob.get("stopped"):
                 st.warning("已停止翻译（已完成的文件结果仍可下载）")
             fres = fjob.get("results") or []
-            if fjob.get("done") and fres:
+            if fjob.get("done") and (fres or fjob.get("failures")):
+                _render_batch_report(fjob, "file")
                 if fjob.get("zip_path") and os.path.isfile(fjob["zip_path"]):
                     with open(fjob["zip_path"], "rb") as f:
                         st.download_button(
@@ -1797,62 +1846,65 @@ with tab_run:
                             file_name=os.path.basename(fjob["zip_path"]),
                             mime="application/zip", type="primary", key="file_zip_dl",
                         )
-                fnames = [f"{i + 1}. {r['name']}" for i, r in enumerate(fres)]
-                fpick = st.radio("选择要查看/下载的文件", fnames, index=0, horizontal=True,
-                                 key=f"file_pick_{len(fres)}")
-                fidx = fnames.index(fpick) if fpick in fnames else 0
-                r = fres[fidx]
-                qa = r["qa"]
-                st.subheader(f"结果：{r['name']}（耗时 {r['elapsed']} 秒）")
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("待翻译片段", qa.total)
-                c2.metric("去重唯一文本", qa.unique)
-                c3.metric("已翻译", qa.translated)
-                c4.metric("问题条数", len(qa.problems))
-                _usg = qa.extra.get("usage") or {}
-                if _usg:
-                    st.info(
-                        f"本次消耗 tokens：输入 {_usg.get('prompt_tokens', 0):,} / "
-                        f"输出 {_usg.get('completion_tokens', 0):,} / "
-                        f"合计 {_usg.get('total_tokens', 0):,}（API 调用 {_usg.get('api_calls', 0)} 次）；"
-                        f"估算费用约 ¥{_usg.get('cost_rmb', 0):.4f}"
-                    )
-                if r.get("before_png") and r.get("after_png") and \
-                        os.path.isfile(r["before_png"]) and os.path.isfile(r["after_png"]):
-                    st.markdown("**原文 vs 译文（左：原文，右：译文）**")
-                    pc1, pc2 = st.columns(2)
-                    with pc1:
-                        st.image(r["before_png"], caption="原文", width='stretch')
-                    with pc2:
-                        st.image(r["after_png"], caption="译文", width='stretch')
-                elif os.path.splitext(r["name"])[1].lower() in (".docx", ".xlsx"):
-                    st.caption("Word / Excel 已保留原格式直接输出，下载后用 Office 打开查看；"
-                               "字体、表格、图片、公式均保持原样。")
-                if qa.problems:
-                    st.markdown("**问题清单（待人工复核）**")
-                    st.write("\n".join(f"- {p}" for p in qa.problems[:30]))
-                with st.expander("处理日志"):
-                    st.code("\n".join(r["logs"]))
+                if not fres:
+                    st.error("本批全部失败，失败原因见上方成本报告表")
+                if fres:
+                    fnames = [f"{i + 1}. {r['name']}" for i, r in enumerate(fres)]
+                    fpick = st.radio("选择要查看/下载的文件", fnames, index=0, horizontal=True,
+                                     key=f"file_pick_{len(fres)}")
+                    fidx = fnames.index(fpick) if fpick in fnames else 0
+                    r = fres[fidx]
+                    qa = r["qa"]
+                    st.subheader(f"结果：{r['name']}（耗时 {r['elapsed']} 秒）")
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("待翻译片段", qa.total)
+                    c2.metric("去重唯一文本", qa.unique)
+                    c3.metric("已翻译", qa.translated)
+                    c4.metric("问题条数", len(qa.problems))
+                    _usg = qa.extra.get("usage") or {}
+                    if _usg:
+                        st.info(
+                            f"本次消耗 tokens：输入 {_usg.get('prompt_tokens', 0):,} / "
+                            f"输出 {_usg.get('completion_tokens', 0):,} / "
+                            f"合计 {_usg.get('total_tokens', 0):,}（API 调用 {_usg.get('api_calls', 0)} 次）；"
+                            f"估算费用约 ¥{_usg.get('cost_rmb', 0):.4f}"
+                        )
+                    if r.get("before_png") and r.get("after_png") and \
+                            os.path.isfile(r["before_png"]) and os.path.isfile(r["after_png"]):
+                        st.markdown("**原文 vs 译文（左：原文，右：译文）**")
+                        pc1, pc2 = st.columns(2)
+                        with pc1:
+                            st.image(r["before_png"], caption="原文", width='stretch')
+                        with pc2:
+                            st.image(r["after_png"], caption="译文", width='stretch')
+                    elif os.path.splitext(r["name"])[1].lower() in (".docx", ".xlsx"):
+                        st.caption("Word / Excel 已保留原格式直接输出，下载后用 Office 打开查看；"
+                                   "字体、表格、图片、公式均保持原样。")
+                    if qa.problems:
+                        st.markdown("**问题清单（待人工复核）**")
+                        st.write("\n".join(f"- {p}" for p in qa.problems[:30]))
+                    with st.expander("处理日志"):
+                        st.code("\n".join(r["logs"]))
 
-                st.markdown("**下载译文**")
-                for i, rr in enumerate(fres):
-                    for j, o in enumerate(rr.get("outputs") or []):
-                        p = o.get("path", "")
-                        if not p or not os.path.isfile(p):
-                            continue
-                        ext = os.path.splitext(p)[1].lower()
-                        mime = {
-                            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
-                            ".jpeg": "image/jpeg", ".webp": "image/webp", ".bmp": "image/bmp",
-                        }.get(ext, "application/octet-stream")
-                        with open(p, "rb") as f:
-                            st.download_button(
-                                f"⬇️ 下载：{rr['name']}（{rr.get('fmt', '')} 译文）", f.read(),
-                                file_name=os.path.basename(p), mime=mime,
-                                key=f"file_dl_{i}_{j}_{len(fres)}",
-                            )
+                    st.markdown("**下载译文**")
+                    for i, rr in enumerate(fres):
+                        for j, o in enumerate(rr.get("outputs") or []):
+                            p = o.get("path", "")
+                            if not p or not os.path.isfile(p):
+                                continue
+                            ext = os.path.splitext(p)[1].lower()
+                            mime = {
+                                ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
+                                ".jpeg": "image/jpeg", ".webp": "image/webp", ".bmp": "image/bmp",
+                            }.get(ext, "application/octet-stream")
+                            with open(p, "rb") as f:
+                                st.download_button(
+                                    f"⬇️ 下载：{rr['name']}（{rr.get('fmt', '')} 译文）", f.read(),
+                                    file_name=os.path.basename(p), mime=mime,
+                                    key=f"file_dl_{i}_{j}_{len(fres)}",
+                                )
 
 # ======================================================================
 # 图纸项目：实证对比

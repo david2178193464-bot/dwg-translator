@@ -35,7 +35,7 @@ from .core import (
 from .text_pipeline import (
     aggregate_items, classify_skip, containing_viewport,
     deterministic_translation, find_numbering_markers, has_numbering_marker,
-    sanitize_glossary,
+    is_right_zone_content, sanitize_glossary,
     viewport_model_rects,
 )
 
@@ -483,14 +483,16 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
 
     def _mark(it: dict, status: str, reason: str = "", zh: str = "") -> None:
         members = it.get("items") or [it]
-        for m in members:
+        for idx, m in enumerate(members):
             row = _rows.get(id(m))
             if row is None:
                 continue
             row["状态"] = status
             row["原因"] = reason
             if zh:
-                row["译文"] = zh
+                # 聚合组只在首行填整组译文，其余标「同上（聚合）」，
+                # 否则对照表碎片行对应整句译文，看着像串译（真实图纸实测）
+                row["译文"] = zh if idx == 0 or len(members) == 1 else "同上（聚合）"
             row["聚合行数"] = len(members)
 
     def _finalize_stats() -> None:
@@ -527,6 +529,11 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 it["tr_text"] = cleaned
             else:
                 it["tr_text"] = src
+        # 参见图号类：图号是译文的一部分，不能剥掉（确定性译法保留图号）；
+        # 必须在上面的 cleaned 覆盖之后再恢复原文
+        if direction == "en2zh" and deterministic_translation(src, profession) \
+                and re.match(r"^\s*(?:REFER\s+TO|SEE|REF\.?)\b", src, re.IGNORECASE):
+            it["tr_text"] = src
         if reason is not None:
             if id(it) in _marker_ids:
                 reason = "说明编号（原位保留，与译文逐条对应）"
@@ -567,7 +574,11 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                     width = max(x1b - x0b, 1e-9)
                     threshold = x1b - _tb_ratio * width
                     cx = (it["box"].x0 + it["box"].x1) / 2.0
-                    if cx > threshold:
+                    # 表格/总说明常排在图签左侧同属右侧区域，是图纸内容
+                    # 不是图签：豁免右侧跳过（真实图纸 GFL 面积表 45 翻/51 跳、
+                    # 电气图整块总说明 64 行被误跳实测）
+                    if cx > threshold and not is_right_zone_content(
+                            it.get("text", ""), it.get("layer", "")):
                         skipped_auto += 1
                         _mark(it, "跳过（右侧图框）", "右侧图框/标题栏不翻译")
                         continue
@@ -586,7 +597,8 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
                 x0b, x1b = _bounds[lname]
                 threshold = x1b - _tb_ratio * max(x1b - x0b, 1e-9)
                 cx = (it["box"].x0 + it["box"].x1) / 2.0
-                in_tb = cx > threshold
+                in_tb = cx > threshold and not is_right_zone_content(
+                    it.get("text", ""), it.get("layer", ""))
             if in_tb:
                 if id(it) in _title_key_ids and _is_direct_entity(it):
                     it["_mode"] = "title_key"
@@ -722,6 +734,7 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
     if det_unique:
         log(f"专业缩略语确定性译法 {len(det_unique)} 条唯一文本（不调用 API，译法强制一致）")
     unique_n += len(det_unique)
+    regular_unique = 0
     if api_items:
         api_map, problems, regular_unique = db._translate_unique(
             api_items, cfg, memory, logs, progress_cb)
@@ -732,6 +745,9 @@ def process_dxf(input_path: str, output_path: str, config: Dict,
             if p.startswith("QA警告"):
                 _qa_warnings.append(p)
     qa.unique = unique_n
+    # 真正送模型的唯一条数（不含缩略语确定性译法），供每单成本报告
+    qa.extra["sent_unique"] = note_unique + regular_unique
+    qa.extra["deterministic_unique"] = len(det_unique)
 
     log("正在排版落图…", 0.86)
     if trans_layer not in doc.layers:
