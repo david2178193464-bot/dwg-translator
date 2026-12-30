@@ -7,12 +7,14 @@
 
 第一期规则：QC-001 未译、QC-002 重复不一致、QC-003 数字令牌不一致、
 QC-004 图号引用丢失、QC-007 缩写译法不一致（疑似）、QC-012 跳过可疑
-（疑似）、QC-015 聚合覆盖不完整。没有坐标/区域/词库确认状态的判定
-诚实降级为疑似或不报，不假装确定。
+（疑似）、QC-015 聚合覆盖不完整、QC-017 日期语义不一致（斜杠日期
+两侧都歧义且无格式约定时降级为疑似 P1，不定罪确定性 P0）。
+没有坐标/区域/词库确认状态的判定诚实降级为疑似或不报，不假装确定。
 """
 
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import io
@@ -277,6 +279,153 @@ _DATE_CN_RE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日")
 _DATE_SLASH_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{2,4})(?![\d/])")
 _DATE_ISO_RE = re.compile(r"(?<![\d\-])(\d{4})-(\d{1,2})-(\d{1,2})(?![\d\-])")
 
+_MONTH_NAMES = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7,
+    "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12,
+    "december": 12,
+}
+_MON = r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|" \
+       r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|" \
+       r"Nov(?:ember)?|Dec(?:ember)?)\.?"
+# 日期片段识别：编号/比例/尺寸不识别（图号 A-2026-03 靠前置字符排除，
+# 1:30、30 days 无年份结构天然不命中）。顺序即优先级，先长后短。
+_DATE_PATTERNS = [
+    ("cn_full", re.compile(r"(?<!\d)(\d{4})年(\d{1,2})月(\d{1,2})日")),
+    ("cn_month", re.compile(r"(?<!\d)(\d{4})年(\d{1,2})月(?!\d)")),
+    ("cn_month_rev", re.compile(r"(?<!\d)(\d{1,2})月(\d{4})(?!\d)")),
+    ("cn_md", re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})日")),
+    ("iso", re.compile(r"(?<![A-Za-z0-9\-/])(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?![\d\-/])")),
+    ("mon_dmy", re.compile(rf"(?<!\d)(\d{{1,2}})[\s\-]{_MON}[\s\-]+(\d{{2,4}})(?!\d)",
+                           re.IGNORECASE)),
+    ("mon_mdy", re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})(?!\d)",
+                           re.IGNORECASE)),
+    ("mon_my", re.compile(rf"\b{_MON}\s+(\d{{4}})(?!\d)", re.IGNORECASE)),
+    ("mon_md", re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?:st|nd|rd|th)?(?![\d,])",
+                          re.IGNORECASE)),
+    ("num_dmy", re.compile(r"(?<![A-Za-z0-9\-/])(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})(?![\d\-/])")),
+    ("ym", re.compile(r"(?<![A-Za-z0-9\-/])(\d{4})-(\d{1,2})(?![\d\-])")),
+]
+
+
+def _full_year(y: int) -> int:
+    return y + 2000 if y < 100 else y
+
+
+def _valid_ymd(y: int, m: int, d: int) -> bool:
+    return 1 <= m <= 12 and 1 <= d <= calendar.monthrange(y, m)[1] \
+        if 1 <= m <= 12 else False
+
+
+def _extract_dates(text: str, date_format: Optional[str] = None) -> List[dict]:
+    """识别日期片段并解析语义。返回 [{raw, precision, values, ambiguous,
+    invalid, fmt}]；values 是可能的 (年,月,日) 元组集合（缺项为 None），
+    歧义斜杠日期有两个候选。date_format 如 MM/DD/YYYY、DD/MM/YYYY，
+    给定时按约定消歧，不再算歧义。"""
+    t = unicodedata.normalize("NFKC", _s(text))
+    claimed: List[Tuple[int, int]] = []
+    found: List[Tuple[int, dict]] = []
+
+    def _free(start: int, end: int) -> bool:
+        return all(end <= a or start >= b for a, b in claimed)
+
+    for kind, pattern in _DATE_PATTERNS:
+        for m in pattern.finditer(t):
+            if not _free(m.start(), m.end()):
+                continue
+            g = m.groups()
+            values, precision, ambiguous, fmt = set(), "day", False, kind
+            if kind == "cn_full":
+                y, mo, d = int(g[0]), int(g[1]), int(g[2])
+                values = {(y, mo, d)}
+            elif kind == "cn_month":
+                precision = "month"
+                values = {(int(g[0]), int(g[1]), None)}
+            elif kind == "cn_month_rev":
+                precision = "month"
+                values = {(int(g[1]), int(g[0]), None)}
+            elif kind == "cn_md":
+                precision = "monthday"
+                values = {(None, int(g[0]), int(g[1]))}
+            elif kind == "iso":
+                y, mo, d = int(g[0]), int(g[1]), int(g[2])
+                values = {(y, mo, d)}
+                fmt = "YYYY-MM-DD"
+            elif kind == "mon_dmy":
+                y = _full_year(int(g[2]))
+                values = {(y, _MONTH_NAMES[g[1].casefold()], int(g[0]))}
+                fmt = "DD-Mon-YYYY"
+            elif kind == "mon_mdy":
+                values = {(int(g[2]), _MONTH_NAMES[g[0].casefold()], int(g[1]))}
+                fmt = "Mon DD, YYYY"
+            elif kind == "mon_my":
+                precision = "month"
+                values = {(int(g[1]), _MONTH_NAMES[g[0].casefold()], None)}
+                fmt = "Mon YYYY"
+            elif kind == "mon_md":
+                precision = "monthday"
+                values = {(None, _MONTH_NAMES[g[0].casefold()], int(g[1]))}
+                fmt = "Mon DD"
+            elif kind == "num_dmy":
+                a, b, y = int(g[0]), int(g[1]), _full_year(int(g[2]))
+                if a > 12 and b <= 12:
+                    values, fmt = {(y, b, a)}, "DD/MM/YYYY"
+                elif b > 12 and a <= 12:
+                    values, fmt = {(y, a, b)}, "MM/DD/YYYY"
+                elif a <= 12 and b <= 12:
+                    if date_format and date_format.upper().startswith("MM"):
+                        values, fmt = {(y, a, b)}, "MM/DD/YYYY（约定）"
+                    elif date_format and date_format.upper().startswith("DD"):
+                        values, fmt = {(y, b, a)}, "DD/MM/YYYY（约定）"
+                    elif a == b:
+                        values, fmt = {(y, a, b)}, "DD/MM 或 MM/DD（同值）"
+                    else:
+                        values = {(y, a, b), (y, b, a)}
+                        ambiguous, fmt = True, "DD/MM 或 MM/DD（歧义）"
+                else:
+                    values = {(y, b, a)}   # 两侧都 >12，非法日期
+                    fmt = "DD/MM/YYYY"
+            elif kind == "ym":
+                y, mo = int(g[0]), int(g[1])
+                if not 1 <= mo <= 12:
+                    continue               # 2026-13 更像编号，不识别
+                precision = "month"
+                values = {(y, mo, None)}
+                fmt = "YYYY-MM"
+            invalid = any(
+                (mo is not None and not 1 <= mo <= 12)
+                or (d is not None and y is not None
+                    and not _valid_ymd(y, mo, d))
+                or (d is not None and y is None
+                    and not _valid_ymd(2024, mo, d))
+                for (y, mo, d) in values)
+            claimed.append((m.start(), m.end()))
+            found.append((m.start(), {
+                "raw": m.group(0), "precision": precision, "values": values,
+                "ambiguous": ambiguous, "invalid": invalid, "fmt": fmt,
+            }))
+    return [d for _, d in sorted(found)]
+
+
+def _strip_dates(text: str) -> str:
+    """把日期片段替换为空格，供 QC-003 数字令牌使用，避免与 QC-017 重复报。"""
+    t = unicodedata.normalize("NFKC", _s(text))
+    for d in _extract_dates(t):
+        t = t.replace(d["raw"], " ", 1)
+    return t
+
+
+def _date_iso(value: Tuple) -> str:
+    y, mo, d = value
+    if y is not None and mo is not None and d is not None:
+        return f"{y}-{mo:02d}-{d:02d}"
+    if y is not None and mo is not None:
+        return f"{y}-{mo:02d}"
+    if mo is not None and d is not None:
+        return f"{mo:02d}-{d:02d}"
+    return str(value)
+
 
 def _date_token(year: int, month: int, day: int) -> Tuple[str, int, int, int]:
     if year < 100:
@@ -287,11 +436,11 @@ def _date_token(year: int, month: int, day: int) -> Tuple[str, int, int, int]:
 def _number_tokens(text: str) -> Counter:
     """数字令牌多重集，等值规范化：.90=0.90、1,000=1000、1/2=0.5。
 
-    日期整体规范化（10/05/2021 与 2021年10月5日等值，27/08/24 的
-    两位年份补全）；编号列表 133,134 按两个数字处理，不当千分位。
+    日期片段先剔除，由 QC-017 单独核对语义，避免同一问题重复报；
+    编号列表 133,134 按两个数字处理，不当千分位。
     """
     out: Counter = Counter()
-    t = unicodedata.normalize("NFKC", _s(text))
+    t = _strip_dates(text)
 
     def _take(pattern, make):
         nonlocal t
@@ -303,24 +452,6 @@ def _number_tokens(text: str) -> Counter:
                 return " "
             return m.group(0)
         t = pattern.sub(repl, t)
-
-    _take(_DATE_CN_RE, lambda m: _date_token(
-        int(m.group(1)), int(m.group(2)), int(m.group(3))))
-    _take(_DATE_ISO_RE, lambda m: _date_token(
-        int(m.group(1)), int(m.group(2)), int(m.group(3))))
-
-    def _slash_date(m):
-        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if a > 12 and b <= 12:
-            day, month = a, b
-        elif b > 12 and a <= 12:
-            month, day = a, b
-        elif a <= 12 and b <= 12:
-            day, month = a, b          # 图纸日期多为日/月/年
-        else:
-            return None
-        return _date_token(y, month, day)
-    _take(_DATE_SLASH_RE, _slash_date)
 
     def _thousands(m):
         try:
@@ -514,7 +645,123 @@ def _qc002_qc007(file_name: str, rows: List[dict],
     return issues
 
 
-def _qc003_qc004(file_name: str, units: List[_Unit]) -> List[dict]:
+def _qc017(file_name: str, unit: _Unit, src: str, target: str,
+           source_date_format: Optional[str] = None,
+           target_date_format: Optional[str] = None,
+           inference_notes: Optional[Tuple[str, str]] = None) -> List[dict]:
+    """QC-017 日期语义不一致：先识别片段、解析、规范化 ISO 比语义。
+
+    两侧都歧义且无格式约定（如 03/04/2026 → 04/03/2026）只报疑似
+    P1 提示确认格式，不定罪确定性 P0；任一侧可消歧且语义不同报 P0。
+    """
+    src_dates = _extract_dates(src, source_date_format)
+    tgt_dates = _extract_dates(target, target_date_format)
+    if not src_dates and not tgt_dates:
+        return []
+    issues: List[dict] = []
+
+    def add(severity, certainty, confidence, evidence, expected, action):
+        issues.append(_issue(
+            "QC-017", severity, certainty, confidence, file_name, src,
+            target, evidence, expected, action, unit.locations()))
+
+    if len(src_dates) != len(tgt_dates):
+        # 精度丢失/虚增：个数相同才谈得上，这里是日期片段增减
+        if src_dates and not tgt_dates:
+            add("P0", "确定性", 1.0,
+                "原文日期 " + "、".join(
+                    f"{d['raw']}（{_date_iso(next(iter(d['values'])))}）"
+                    for d in src_dates) + "，译文中缺失",
+                "译文保留全部日期", "恢复日期后复查")
+        elif tgt_dates and not src_dates:
+            add("P1", "确定性", 1.0,
+                "译文多出日期 " + "、".join(d["raw"] for d in tgt_dates)
+                + "，原文无日期",
+                "译文不虚构日期", "删除多出日期或人工确认来源")
+        else:
+            add("P1", "确定性", 1.0,
+                f"日期片段个数不一致：原文 {len(src_dates)} 个"
+                f"（{'、'.join(d['raw'] for d in src_dates)}），"
+                f"译文 {len(tgt_dates)} 个"
+                f"（{'、'.join(d['raw'] for d in tgt_dates)}）",
+                "日期片段一一对应", "逐个核对日期")
+        return issues
+
+    # 范围端点交换：多重集相同但顺序不同
+    def _key(d):
+        return frozenset(d["values"])
+    if len(src_dates) >= 2 \
+            and Counter(map(_key, src_dates)) == Counter(map(_key, tgt_dates)) \
+            and [_key(d) for d in src_dates] != [_key(d) for d in tgt_dates]:
+        add("P1", "确定性", 1.0,
+            "日期范围端点顺序交换：原文 "
+            + " 至 ".join(d["raw"] for d in src_dates)
+            + "，译文 " + " 至 ".join(d["raw"] for d in tgt_dates),
+            "起止端点顺序不变", "恢复端点顺序")
+        return issues
+
+    for sd, td in zip(src_dates, tgt_dates):
+        s_iso = "/".join(sorted(_date_iso(v) for v in sd["values"]))
+        t_iso = "/".join(sorted(_date_iso(v) for v in td["values"]))
+        base = (f"原文日期 {sd['raw']}（{sd['fmt']} → {s_iso}），"
+                f"译文日期 {td['raw']}（{td['fmt']} → {t_iso}）")
+        if inference_notes and any(n for n in inference_notes):
+            base += "；日期格式推断范围：" + "；".join(
+                n for n in inference_notes if n)
+        if td["invalid"] and not sd["invalid"]:
+            add("P0", "确定性", 1.0, base + "，译文日期不合法",
+                f"译文日期合法且等于 {s_iso}", "恢复原日期")
+            continue
+        if sd["precision"] != td["precision"]:
+            # 精度不同：粗精度与细精度前缀一致 = 精度丢失/虚增
+            def _prefix(values, precision):
+                out = set()
+                for (y, mo, d) in values:
+                    if precision == "month":
+                        out.add((y, mo))
+                    elif precision == "monthday":
+                        out.add((mo, d))
+                    else:
+                        out.add((y, mo, d))
+                return out
+            coarse = "month" if "month" in (sd["precision"], td["precision"]) \
+                else "monthday"
+            if _prefix(sd["values"], coarse) & _prefix(td["values"], coarse):
+                if sd["precision"] == "day":
+                    add("P1", "确定性", 1.0,
+                        base + "，译文精度丢失（全日期只剩"
+                        + ("年月" if coarse == "month" else "月日") + "）",
+                        f"译文保留全日期 {s_iso}", "补回具体日期")
+                else:
+                    add("P1", "确定性", 1.0,
+                        base + "，译文精度虚增（原文无具体日期）",
+                        f"译文只保留原文精度 {s_iso}",
+                        "删除虚构的具体日期")
+            else:
+                add("P0", "确定性", 1.0, base + "，日期语义不一致",
+                    f"译文日期等于 {s_iso}", "恢复原日期")
+            continue
+        common = sd["values"] & td["values"]
+        if common:
+            if (sd["ambiguous"] or td["ambiguous"]) \
+                    and _norm(sd["raw"]) != _norm(td["raw"]):
+                add("P1", "疑似", 0.6,
+                    base + "，歧义格式未经足够证据消歧"
+                    "（无格式约定，或文件级推断样本不足/有矛盾），"
+                    "无法确定是格式转换还是日月互换",
+                    "确认来源/目标日期格式约定后判定",
+                    "人工确认格式约定，确认后写入项目约定")
+            continue
+        add("P0", "确定性", 1.0, base + "，日期语义不一致",
+            f"译文日期等于 {s_iso}", "恢复原日期")
+    return issues
+
+
+def _qc003_qc004_qc017(file_name: str, units: List[_Unit],
+                       source_date_format: Optional[str] = None,
+                       target_date_format: Optional[str] = None,
+                       inference_notes: Optional[Tuple[str, str]] = None
+                       ) -> List[dict]:
     issues = []
     for unit in units:
         if _is_skip(unit.first) or _is_failed(unit.first):
@@ -522,6 +769,10 @@ def _qc003_qc004(file_name: str, units: List[_Unit]) -> List[dict]:
         src, target = unit.source, unit.target
         if not target.strip() or not src.strip():
             continue
+        # QC-017 日期语义（日期片段已从 QC-003 数字令牌中剔除，不重复报）
+        issues += _qc017(file_name, unit, src, target,
+                         source_date_format, target_date_format,
+                         inference_notes)
         # QC-004 图号引用丢失（先查，证据更具体）
         lost_refs = [c for c in _reference_codes(src)
                      if _code_norm(c) not in _code_norm(target)]
@@ -707,10 +958,44 @@ def _reconcile(summary: dict, stats: dict) -> List[str]:
     return diffs
 
 
-def build_qc_report(files, batch_stats: Optional[dict] = None) -> dict:
+
+def _infer_date_format(rows: List[dict], field: str, side: str):
+    """文件级日期格式推断（单侧）：至少 2 个独立无歧义样本同向、
+    零矛盾才可作为约定消歧；同一日期重复只算一个样本；有矛盾或
+    样本不足一律不推断（歧义日期降疑似），不搞多数票。
+    返回 (format_or_None, evidence_note)。"""
+    samples = {"DD/MM/YYYY": set(), "MM/DD/YYYY": set()}
+    for r in rows:
+        text = unicodedata.normalize("NFKC", _s(r.get(field)))
+        for m in re.finditer(
+                r"(?<![A-Za-z0-9\-/])(\d{1,2})/(\d{1,2})/(\d{2,4})"
+                r"(?![\d\-/])", text):
+            a, b, y = int(m.group(1)), int(m.group(2)), _full_year(int(m.group(3)))
+            if a > 12 and b <= 12:
+                samples["DD/MM/YYYY"].add((a, b, y))
+            elif b > 12 and a <= 12:
+                samples["MM/DD/YYYY"].add((a, b, y))
+    dd, mm = len(samples["DD/MM/YYYY"]), len(samples["MM/DD/YYYY"])
+    if dd and mm:
+        return None, (f"{side}侧证据矛盾（DD/MM 独立样本 {dd} 个、"
+                      f"MM/DD 独立样本 {mm} 个），不推断")
+    fmt, n = ("DD/MM/YYYY", dd) if dd else ("MM/DD/YYYY", mm)
+    if n >= 2:
+        return fmt, (f"{side}侧文件级推断 {fmt}：{n} 个独立无歧义样本"
+                     "同向、零矛盾")
+    if n == 1:
+        return None, (f"{side}侧仅 1 个独立无歧义样本（{fmt} 方向），"
+                      "低于 2 个门槛，不推断")
+    return None, ""
+
+
+def build_qc_report(files, batch_stats: Optional[dict] = None,
+                    source_date_format: Optional[str] = None,
+                    target_date_format: Optional[str] = None) -> dict:
     """files: 每文件对照表 rows；batch_stats: 成本报告或其 summary（可选）。
 
-    返回 {"summary": 批次摘要, "issues": 问题清单, "files": 逐文件摘要}。
+    source/target_date_format 为日期格式约定（如 MM/DD/YYYY），缺失时
+    歧义斜杠日期按 QC-017 降级为疑似。返回批次摘要/问题清单/逐文件摘要。
     """
     file_list = _normalize_files(files)
     all_issues: List[dict] = []
@@ -724,7 +1009,16 @@ def build_qc_report(files, batch_stats: Optional[dict] = None) -> dict:
         issues: List[dict] = []
         issues += _qc001(file_name, rows, unit_of)
         issues += _qc002_qc007(file_name, rows, unit_of)
-        issues += _qc003_qc004(file_name, units)
+        # 文件级日期格式推断：原文/译文两侧分别推断，至少 2 个独立
+        # 无歧义样本同向、零矛盾才消歧；不混推、不跨侧套用。
+        src_fmt, tgt_fmt = source_date_format, target_date_format
+        src_note = tgt_note = ""
+        if not src_fmt:
+            src_fmt, src_note = _infer_date_format(rows, "原文", "原文")
+        if not tgt_fmt:
+            tgt_fmt, tgt_note = _infer_date_format(rows, "译文", "译文")
+        issues += _qc003_qc004_qc017(file_name, units, src_fmt, tgt_fmt,
+                                     (src_note, tgt_note))
         issues += _qc012(file_name, rows)
         issues += _qc015(file_name, units, agg_problems)
         all_issues += issues

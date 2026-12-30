@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""质检报告第一期离线测试：设计稿验收用例 A1/A3/A4/A5/A8/A9、B1/B2/B3/B5/B6/B7。"""
+"""质检报告离线测试：第一期验收 A/B 用例、QC-017 日期 D/E 用例、金标准集回归。"""
 import csv
 import io
+import json
+import os
 import zipfile
 from types import SimpleNamespace
 
@@ -193,3 +195,137 @@ def test_batch_zip_includes_qc_csv(tmp_path):
     with zipfile.ZipFile(zp) as zf:
         qc = zf.read("质检问题清单.csv").decode("utf-8-sig")
     assert "QC-003" in qc and "对账一致" in qc
+
+
+# --- QC-017 日期核对（D1-D10 正例 / E1-E10 反例）---------------------------
+
+def _date(src, tgt, **kw):
+    return build_qc_report([{"name": "图纸.dwg", "rows": [_row(src, tgt)]}],
+                           **kw)
+
+
+def test_qc017_ambiguous_slash_date_suspected_not_p0():
+    rep = _date("03/04/2026", "04/03/2026")
+    hits = [i for i in rep["issues"] if i["规则"] == "QC-017"]
+    assert len(hits) == 1
+    assert hits[0]["严重程度"] == "P1" and hits[0]["确定性"] == "疑似"
+    assert "歧义" in hits[0]["证据"]
+    assert "QC-003" not in _rules(rep)       # 日期不与数字规则重复报
+
+
+def test_qc017_with_format_convention_is_deterministic_p0():
+    rep = _date("03/04/2026", "04/03/2026",
+                source_date_format="MM/DD/YYYY",
+                target_date_format="MM/DD/YYYY")
+    hits = [i for i in rep["issues"] if i["规则"] == "QC-017"]
+    assert len(hits) == 1
+    assert hits[0]["严重程度"] == "P0" and hits[0]["确定性"] == "确定性"
+    assert "2026-03-04" in hits[0]["证据"] and "2026-04-03" in hits[0]["证据"]
+
+
+def test_qc017_equivalent_formats_not_reported():
+    for src, tgt in [("2026-12-30", "30 Dec 2026"),
+                     ("2026年12月", "Dec 2026"),
+                     ("30-Dec-26", "2026-12-30"),
+                     ("12月30日", "Dec 30"),
+                     ("A-2026-03", "A-2026-03"),
+                     ("SCALE 1:30", "比例 1:30"),
+                     ("30 days", "30天")]:
+        assert _date(src, tgt)["issues"] == [], (src, tgt)
+
+
+# --- 金标准集回归 ----------------------------------------------------------
+
+def test_golden_cases_all_pass():
+    path = os.path.join(os.path.dirname(__file__), "golden",
+                        "qc_golden_cases.json")
+    doc = json.load(open(path, encoding="utf-8"))
+    cases = [c for c in doc["cases"] if c["status"] == "active"]
+    assert len(cases) >= 30
+    # 正反例配平、case_id 不复用
+    verdicts = [c["expected_verdict"] for c in cases]
+    assert verdicts.count("no_report") >= verdicts.count("report") // 2
+    assert len({c["case_id"] for c in doc["cases"]}) == len(doc["cases"])
+    cert_map = {"deterministic": "确定性", "suspected": "疑似"}
+    for case in cases:
+        ctx = case.get("context") or {}
+        if ctx.get("rows"):
+            rows = [_row(s, t, status=st, agg=agg)
+                    for s, t, st, agg in ctx["rows"]]
+        else:
+            rows = [_row(case["source_text_redacted"],
+                         case["target_text_redacted"],
+                         status=ctx.get("status", "已落图"),
+                         reason=ctx.get("reason", ""))]
+        rep = build_qc_report(
+            [{"name": "金标准.dwg", "rows": rows}],
+            source_date_format=ctx.get("source_date_format"),
+            target_date_format=ctx.get("target_date_format"))
+        hits = [i for i in rep["issues"] if i["规则"] == case["rule_id"]]
+        if case["expected_verdict"] == "no_report":
+            assert not hits, (case["case_id"], hits)
+        else:
+            assert hits, (case["case_id"], rep["issues"])
+            assert hits[0]["严重程度"] == case["expected_severity"], case["case_id"]
+            assert hits[0]["确定性"] == cert_map[case["expected_certainty"]], \
+                case["case_id"]
+
+
+def test_golden_cases_schema_and_governance():
+    """金标准集治理：必填齐全、枚举合法、ID 唯一、正反配平、P0 确认状态。"""
+    path = os.path.join(os.path.dirname(__file__), "golden",
+                        "qc_golden_cases.json")
+    doc = json.load(open(path, encoding="utf-8"))
+    cases = doc["cases"]
+    required = {"case_id", "case_source", "issue_type", "rule_id",
+                "direction", "profession", "source_text_redacted",
+                "target_text_redacted", "context", "expected_verdict",
+                "expected_severity", "expected_certainty", "rationale",
+                "regression_purpose", "false_positive_guard", "created_at",
+                "status", "reviewer_status", "redaction_note"}
+    enums = {
+        "case_source": {"real", "synthetic", "false_positive"},
+        "expected_verdict": {"report", "suspected", "no_report"},
+        "expected_severity": {"P0", "P1", "P2", "P3", "none"},
+        "expected_certainty": {"deterministic", "suspected", "none"},
+        "status": {"active", "deprecated"},
+        "reviewer_status": {"human_confirmed", "pending"},
+        "confirmed_by": {"owner", "pending_owner_confirmation",
+                         "not_required"},
+    }
+    assert len({c["case_id"] for c in cases}) == len(cases)   # ID 永不复用
+    for c in cases:
+        assert required <= set(c), (c.get("case_id"), required - set(c))
+        for field, allowed in enums.items():
+            if field in c:
+                assert c[field] in allowed, (c["case_id"], field, c[field])
+        if c["expected_severity"] == "P0":
+            assert c.get("confirmed_by"), c["case_id"]        # P0 确认状态
+        if c["status"] == "deprecated":
+            assert c.get("deprecation_reason"), c["case_id"]  # 只废弃不删除
+        if c["expected_verdict"] == "no_report":
+            assert c["expected_severity"] == "none"
+            assert c["expected_certainty"] == "none"
+    active = [c for c in cases if c["status"] == "active"]
+    verdicts = [c["expected_verdict"] for c in active]
+    positives = verdicts.count("report") + verdicts.count("suspected")
+    assert verdicts.count("no_report") >= positives // 2      # 正反配平
+
+
+def test_qc017_inference_threshold_and_side_separation():
+    """推断门槛：单样本/重复样本不消歧；两侧分别推断不跨侧套用。"""
+    main = _row("03/04/2026", "04/03/2026")
+    ev = _row("27/08/2026", "27/08/2026")
+    # 同一样本重复出现只算一个 -> 疑似，证据写明样本数与范围
+    rep = build_qc_report([{"name": "t.dwg", "rows": [main, ev, dict(ev)]}])
+    hits = [i for i in rep["issues"] if i["规则"] == "QC-017"]
+    assert len(hits) == 1 and hits[0]["确定性"] == "疑似"
+    assert "仅 1 个独立无歧义样本" in hits[0]["证据"]
+    assert "原文侧" in hits[0]["证据"] and "译文侧" in hits[0]["证据"]
+    # 只有原文侧双样本、译文侧无证据 -> 不跨侧套用，仍疑似
+    rows = [main, _row("27/08/2026", "2026年8月27日"),
+            _row("28/09/2026", "2026年9月28日")]
+    rep = build_qc_report([{"name": "t.dwg", "rows": rows}])
+    hits = [i for i in rep["issues"] if i["规则"] == "QC-017"]
+    assert len(hits) == 1 and hits[0]["确定性"] == "疑似"
+    assert "原文侧文件级推断" in hits[0]["证据"]
