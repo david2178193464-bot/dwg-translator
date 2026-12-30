@@ -490,8 +490,10 @@ def apply() -> None:
     # 提示词：调用原 _build_prompt 后追加中文译文规则（已有同样规则的本地新版自动跳过）
     orig_build = _core._build_prompt
 
-    def _build_prompt(texts, profession, glossary, direction="en2zh", domain="drawing"):
-        p = orig_build(texts, profession, glossary, direction=direction, domain=domain)
+    def _build_prompt(texts, profession, glossary, direction="en2zh", domain="drawing",
+                      **kwargs):
+        p = orig_build(texts, profession, glossary, direction=direction, domain=domain,
+                       **kwargs)
         if direction != "en2zh" or domain != "drawing" or "专有名称" in p:
             return p
         extra = (

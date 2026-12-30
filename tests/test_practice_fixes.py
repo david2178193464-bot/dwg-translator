@@ -120,3 +120,15 @@ def test_copy_verified(tmp_path):
     dst = tmp_path / "b.dxf"
     assert _copy_verified(str(src), str(dst)) == str(dst)
     assert dst.read_bytes() == src.read_bytes()
+
+
+def test_pdf_layout_prompt_wrapper_accepts_strict_numbers():
+    # 线上回归：core 新增 strict_numbers 参数后，pdf_layout_fix 的
+    # _build_prompt 包装层未透传，导致 PDF 分批翻译全部报
+    # "got an unexpected keyword argument 'strict_numbers'"。
+    from dwg_translator import core, pdf_layout_fix
+    pdf_layout_fix.apply()
+    p = core._build_prompt(["EXIT DOOR 900"], PROF, {},
+                           direction="en2zh", domain="drawing",
+                           strict_numbers=True)
+    assert "EXIT DOOR 900" in p
