@@ -28,6 +28,17 @@ import requests
 _USAGE_LOCK = threading.Lock()
 _USAGE = {"api_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
+# 同一缓存文件的保存串行化：多任务并发 save 时读-合并-替换必须互斥，
+# 否则后写者会覆盖先写者刚落盘的条目。
+_MEMORY_SAVE_LOCKS: Dict[str, threading.Lock] = {}
+_MEMORY_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _memory_save_lock(path: str) -> threading.Lock:
+    key = os.path.abspath(path)
+    with _MEMORY_SAVE_LOCKS_GUARD:
+        return _MEMORY_SAVE_LOCKS.setdefault(key, threading.Lock())
+
 
 def reset_usage() -> None:
     """每次处理文件前清零 token 统计。"""
@@ -448,7 +459,8 @@ class TranslationMemory:
         if path and os.path.isfile(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    self.data = json.load(f)
+                    loaded = json.load(f)
+                self.data = loaded if isinstance(loaded, dict) else {}
             except Exception:
                 self.data = {}
 
@@ -456,27 +468,64 @@ class TranslationMemory:
     def _key(text: str) -> str:
         return re.sub(r"\s+", " ", (text or "").strip().upper())
 
+    def _data_key(self, text: str) -> str:
+        # 缓存文件在英译中/中译英之间共用同一路径，键必须带方向，
+        # 否则同一原文在两个方向会互相命中错误译文。
+        return f"{self.direction}\x00{self._key(text)}"
+
     def lookup(self, text: str) -> Optional[str]:
         k = self._key(text)
         if k in self.glossary:
             return self.glossary[k]
-        return self.data.get(k)
+        hit = self.data.get(self._data_key(text))
+        if hit is not None:
+            return hit
+        # 旧版缓存键不带方向（历史数据以英译中为主），仅英译中回退读取，
+        # 中译英不读旧键，避免把英译中译文当成中译英结果。
+        if self.direction == "en2zh":
+            legacy = self.data.get(k)
+            if legacy is not None:
+                # 命中旧键时顺手迁移为带方向的新键并删旧键，避免两套键长期共存
+                with self._lock:
+                    self.data[self._data_key(text)] = legacy
+                    self.data.pop(k, None)
+            return legacy
+        return None
 
     def remember(self, text: str, translation: str) -> None:
         if not translation:
             return
         with self._lock:
-            self.data[self._key(text)] = translation
+            self.data[self._data_key(text)] = translation
 
     def save(self) -> None:
         if not self.path:
             return
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-            with self._lock:
-                snapshot = json.dumps(self.data, ensure_ascii=False, indent=1)
-            with open(self.path, "w", encoding="utf-8") as f:
-                f.write(snapshot)
+            with _memory_save_lock(self.path), self._lock:
+                # 合并磁盘上其他任务/会话刚写入的条目，避免整文件覆盖丢失；
+                # 本实例的条目优先。写临时文件后原子替换，防并发写坏缓存。
+                merged: Dict[str, str] = {}
+                if os.path.isfile(self.path):
+                    try:
+                        with open(self.path, encoding="utf-8") as f:
+                            on_disk = json.load(f)
+                        if isinstance(on_disk, dict):
+                            merged.update(on_disk)
+                    except Exception:
+                        pass
+                merged.update(self.data)
+                # 已迁移为带方向键的旧键不再保留（磁盘合并会把旧键带回来）
+                for old_key in [k for k in merged if "\x00" not in k]:
+                    if f"en2zh\x00{old_key}" in merged:
+                        merged.pop(old_key, None)
+                self.data = merged
+                snapshot = json.dumps(merged, ensure_ascii=False, indent=1)
+                tmp_path = f"{self.path}.tmp{os.getpid()}.{threading.get_ident()}"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(snapshot)
+                os.replace(tmp_path, self.path)
         except Exception:
             pass
 

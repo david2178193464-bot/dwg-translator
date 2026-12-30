@@ -3,7 +3,7 @@
 import os
 
 import ezdxf
-import fitz
+import pymupdf as fitz
 
 from dwg_translator import pdf_backend as pb
 from dwg_translator.ux_helpers import (

@@ -425,7 +425,7 @@ def _norm_boxes_to_rects(boxes, meta: dict) -> list:
 
 def _build_pdf_preview(q: dict, sig: str) -> dict:
     """渲染 PDF 第一页作为手动框选预览图（不翻译区域按归一化坐标应用到所有页）。"""
-    import fitz
+    import pymupdf as fitz
     base_dir = os.path.join(RUN_DIR, "_pdf_box_preview", sig)
     os.makedirs(base_dir, exist_ok=True)
     doc = fitz.open(q["path"])

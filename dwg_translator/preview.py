@@ -179,7 +179,7 @@ def render_dxf_compare(before_dxf: str, after_dxf: str, png_path: str,
 
 def render_pdf_png(pdf_path: str, png_path: str, page_no: int = 0, dpi: int = 110) -> str:
     """PDF 页面渲染为 PNG。"""
-    import fitz  # PyMuPDF
+    import pymupdf as fitz  # PyMuPDF
     doc = fitz.open(pdf_path)
     try:
         page = doc[page_no]
@@ -194,7 +194,7 @@ def render_pdf_png(pdf_path: str, png_path: str, page_no: int = 0, dpi: int = 11
 def render_pdf_compare(before_pdf: str, after_pdf: str, png_path: str,
                        page_no: int = 0, dpi: int = 110) -> str:
     """PDF 原图 / 译文图 左右并排对比图。"""
-    import fitz
+    import pymupdf as fitz
     from PIL import Image
 
     def _page_png(path):
