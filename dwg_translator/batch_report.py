@@ -18,6 +18,7 @@ import re
 import zipfile
 from typing import Dict, List, Optional
 
+from .qc_report import build_qc_report, qc_report_to_csv
 from .text_pipeline import rows_to_csv
 
 REPORT_COLUMNS = [
@@ -215,9 +216,12 @@ def safe_arcname(name: str, used: set) -> str:
 
 def build_batch_zip(zip_path: str, results: List[dict], report: dict,
                     report_name: str = "每单成本报告.csv") -> List[str]:
-    """打包一单：各译文文件 + 各对照表 CSV + 成本报告 CSV。返回包内清单。"""
+    """打包一单：译文 + 对照表 + 质检问题清单 + 成本报告。返回包内清单。"""
     used: set = set()
     manifest: List[str] = []
+    qc_files: List[dict] = []
+    qc_stats: Dict[str, int] = {}
+    prices = report.get("prices") or {}
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for r in results or []:
             outs = r.get("outputs") or (
@@ -235,6 +239,17 @@ def build_batch_zip(zip_path: str, results: List[dict], report: dict,
                 arc = safe_arcname(f"{stem}_对照表.csv", used)
                 zf.writestr(arc, rows_to_csv(table).encode("utf-8-sig"))
                 manifest.append(arc)
+                qc_files.append({"name": r.get("name", "图纸"), "rows": table})
+                # 只用有对照表的文件做质检对账，避免无表文件造成假差异
+                row = file_row(r, prices)
+                for key in ["文本总数", "待翻译", "已落图", "跳过/预过滤",
+                            "无空位", "唯一送模型"]:
+                    qc_stats[key] = qc_stats.get(key, 0) + _int(row.get(key))
+        if qc_files:
+            qc = build_qc_report(qc_files, qc_stats)
+            arc = safe_arcname("质检问题清单.csv", used)
+            zf.writestr(arc, qc_report_to_csv(qc).encode("utf-8-sig"))
+            manifest.append(arc)
         arc = safe_arcname(report_name, used)
         zf.writestr(arc, report_to_csv(report).encode("utf-8-sig"))
         manifest.append(arc)
