@@ -20,7 +20,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from dwg_translator import (
-    DEFAULT_CONFIG, auto_add_glossary, compare_bar_chart, convert_dwg_to_dxf,
+    DEFAULT_CONFIG, auto_add_glossary_with_report, compare_bar_chart, convert_dwg_to_dxf,
     convert_dxf_to_dwg, dwg_converter_status, export_dxf_to_pdf, process_file,
     render_dxf_compare, render_pdf_compare, validate_config,
 )
@@ -30,6 +30,11 @@ from dwg_translator.file_translate import (
     SUPPORTED_EXTS as FILE_SUPPORTED_EXTS, translate_document_file,
 )
 from dwg_translator.visual_review import run_visual_review
+from dwg_translator.ux_helpers import (
+    KEY_GUIDE_MD, PRIVACY_MD, SAMPLE_NAME, SAMPLE_PROFESSION, build_sample_drawing,
+    existing_queue,
+)
+from dwg_translator.glossary_filter import format_rejection_summary
 from dwg_translator.preview import bar_chart
 from dwg_translator import pdf_patch
 pdf_patch.apply()
@@ -310,6 +315,11 @@ if "bg_choice" not in st.session_state:
     st.session_state["bg_choice"] = BUILTIN_BACKGROUNDS[0][0]
 dw_state = _get_state("dw_state_v2", DW_DEFAULTS)
 file_state = _get_state("file_state_v2", FILE_DEFAULTS)
+# 示例图纸一键载入时预置专业：必须在侧边栏控件创建前应用
+_pending_prof = st.session_state.pop("dw_pending_profession", None)
+if _pending_prof:
+    dw_state["profession"] = _pending_prof
+    st.session_state["dw_prof_w"] = _pending_prof
 # CAD 专用变量提前初始化，避免切到文件翻译时未定义（NameError: cad_tb_mode）
 cad_tb_mode = dw_state.get("cad_title_block", "skip")
 cad_right_ratio = float(dw_state.get("cad_right_ratio", 0.30))
@@ -474,6 +484,16 @@ with st.sidebar:
     if endpoint.strip().endswith("cmn5d"):
         st.warning("这个接入点返回慢、还爱带多余格式，容易一直重试卡住。"
                    "建议换成 ep-m-20260807105048-mbckx")
+    with st.expander("🔑 没有 Key？获取指南 + 🔒 隐私与数据说明",
+                     expanded=not (api_key and endpoint)):
+        st.markdown(KEY_GUIDE_MD)
+        st.markdown(PRIVACY_MD)
+    share_glossary = st.checkbox(
+        "把新术语加入共享词库（全公司复用，省 token）", value=True, key="share_glossary_w",
+        help="默认开：只收短的通用工程术语（如 FIRE DAMPER=防火阀）供全公司复用；"
+             "设备位号、尺寸、合同/项目/图纸编号、路径、长句、客户专名会自动过滤，"
+             "不入库、不外泄。取消勾选则本次不共享、不同步 GitHub",
+    )
     st.divider()
 
     _bg_uploaded = None
@@ -864,6 +884,7 @@ class _StopTranslation(Exception):
 # ======================================================================
 def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
     new_terms_all = {}
+    glossary_filtered_all = []
     shared = dict(job.get("shared_gloss") or {})
     total_n = max(1, len(job["queue"]))
     for i, item in enumerate(job["queue"]):
@@ -937,19 +958,25 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
                 raise _StopTranslation()
             job["progress"] = min(1.0, base + span)
 
-            # 自动把这次新翻出的短术语并入共享术语表（仅英译中）
+            # 自动把这次新翻出的短术语并入共享术语表（仅英译中，用户可取消共享）
+            # 入库前经 glossary_filter 过滤：只收通用术语，位号/尺寸/编号/
+            # 路径/长句/专名等客户专属词条不入库，并记录过滤统计
             new_terms = {}
-            if cfg.get("direction", "en2zh") == "en2zh":
+            glossary_filtered = []
+            if cfg.get("direction", "en2zh") == "en2zh" and job.get("share_glossary", True):
                 try:
                     with open(cache_file, encoding="utf-8") as f:
                         new_cache = json.load(f)
                     diff = {k: v for k, v in new_cache.items() if v and old_cache.get(k) != v}
-                    new_terms = auto_add_glossary(diff, GLOSS_AUTO_PATH)
+                    new_terms, glossary_filtered = auto_add_glossary_with_report(
+                        diff, GLOSS_AUTO_PATH)
                     for k, v in new_terms.items():
                         if k not in shared:
                             shared[k] = v
                     if new_terms:
                         new_terms_all.update(new_terms)
+                    if glossary_filtered:
+                        glossary_filtered_all.extend(glossary_filtered)
                 except Exception:
                     pass
 
@@ -1038,10 +1065,12 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
                 "name": fname, "out_path": out_path, "outputs": outputs,
                 "format_errors": format_errors, "qa": qa, "logs": logs,
                 "elapsed": elapsed, "compare_png": compare_png, "chart_png": chart_png,
-                "new_terms": new_terms, "review": review,
+                "new_terms": new_terms, "glossary_filtered": glossary_filtered,
+                "review": review,
             })
             job["shared_gloss"] = shared
             job["new_terms_total"] = new_terms_all
+            job["glossary_filtered_total"] = glossary_filtered_all
         except _StopTranslation:
             job["stopped"] = True
             break
@@ -1072,7 +1101,7 @@ def _worker(job: dict, cfg: dict, gh_token: str, gh_repo: str) -> None:
         except Exception:
             job["zip_path"] = None
 
-    if new_terms_all and not job.get("stop"):
+    if new_terms_all and not job.get("stop") and job.get("share_glossary", True):
         _save_shared_glossary_locally(shared)
         job["shared_gloss"] = shared
         if _push_shared_glossary_to_github(shared, gh_token, gh_repo):
@@ -1208,7 +1237,43 @@ with tab_run:
             if st.button("🗑 清空已选文件", key="dw_clear_btn"):
                 _bump_uploader("dw_uploader_nonce", "dw_uploader")
                 st.rerun()
-        elif IS_LOCAL_PC:
+        if not queue:
+            # 示例图纸 / 上次文件重跑：文件已在服务器临时目录，无需重新上传
+            _preset = existing_queue(st.session_state.get("dw_preset_queue") or [])
+            if _preset:
+                queue = _preset
+                st.info("已载入：" + "、".join(q["name"] for q in queue)
+                        + "（改设置后可直接点「开始翻译」，无需重新上传）")
+                if st.button("🗑 清除已载入文件", key="dw_preset_clear"):
+                    st.session_state.pop("dw_preset_queue", None)
+                    st.rerun()
+            else:
+                _c1, _c2 = st.columns(2)
+                if _c1.button("🧪 试试示例图纸（暖通小图，无需自己的图纸）",
+                              key="dw_sample_btn"):
+                    _src = os.path.join(ROOT, "assets", SAMPLE_NAME)
+                    _dst = os.path.join(UPLOAD_DIR, SAMPLE_NAME)
+                    if os.path.isfile(_src):
+                        shutil.copyfile(_src, _dst)
+                    else:  # 资产缺失时运行时生成合成示例图兜底
+                        try:
+                            build_sample_drawing(_dst)
+                        except Exception:
+                            pass
+                    if os.path.isfile(_dst):
+                        st.session_state["dw_preset_queue"] = [
+                            {"name": SAMPLE_NAME, "path": _dst}]
+                        st.session_state["dw_pending_profession"] = SAMPLE_PROFESSION
+                        st.rerun()
+                    else:
+                        st.warning("示例图纸文件缺失，请直接上传自己的图纸")
+                _last = existing_queue(st.session_state.get("dw_last_queue") or [])
+                if _last and _c2.button(
+                        f"🔁 用上次文件再翻一次（{len(_last)} 个）",
+                        key="dw_rerun_btn"):
+                    st.session_state["dw_preset_queue"] = _last
+                    st.rerun()
+        if not queue and IS_LOCAL_PC:
             folder_path = st.text_input("或者读取本机文件夹", DEFAULT_FOLDER)
             if os.path.isdir(folder_path):
                 suffix = validate_config(run_config)["output_suffix"]
@@ -1224,8 +1289,9 @@ with tab_run:
                     st.warning("文件夹里没有待处理的 PDF / DXF / DWG 文件")
             else:
                 st.warning(f"文件夹不存在：{folder_path}（可直接上传文件）")
-        else:
-            st.info("请先上传图纸文件（.dxf / .pdf / .dwg），上传后点「开始翻译」")
+        elif not queue:
+            st.info("请先上传图纸文件（.dxf / .pdf / .dwg），或点上方「试试示例图纸」，"
+                    "然后点「开始翻译」")
 
 # ---------- 手动框选不翻译区域（CAD / PDF 各自独立，支持多次框选 + 手动确认） ----------
         _cad_queue = [q for q in queue if q["name"].lower().endswith((".dxf", ".dwg"))]
@@ -1451,10 +1517,15 @@ with tab_run:
                     "queue": queue, "msg": "", "progress": 0.0, "done": False, "stop": False,
                     "stopped": False, "error": "", "results": [], "done_n": 0,
                     "shared_gloss": dict(shared_gloss or {}),
-                    "new_terms_total": {}, "gh_synced": False,
+                    "new_terms_total": {}, "glossary_filtered_total": [],
+                    "gh_synced": False,
                     "make_compare": make_compare, "zip_path": None,
+                    "share_glossary": bool(share_glossary),
                 }
                 st.session_state["job"] = new_job
+                # 保留本次文件，改设置后可「用上次文件再翻一次」免重传
+                st.session_state["dw_last_queue"] = list(queue)
+                st.session_state.pop("dw_preset_queue", None)
                 gh_token = _secret("GITHUB_TOKEN")
                 gh_repo = _secret("GITHUB_REPO") or GH_GLOSS_REPO_DEFAULT
                 _send_cfg = dict(run_config)
@@ -1595,13 +1666,24 @@ with tab_run:
                     for _c in qa.extra.get("missed_crops", [])[:6]:
                         if os.path.isfile(_c.get("path", "")):
                             st.image(_c["path"], caption=_c.get("text", ""), width=600)
-                if res.get("new_terms"):
-                    with st.expander(f"自动新增术语 {len(res['new_terms'])} 条（下一次翻译自动生效）"):
-                        st.write("\n".join(f"- {k} = {v}" for k, v in res["new_terms"].items()))
+                _filtered = res.get("glossary_filtered") or []
+                if res.get("new_terms") or _filtered:
+                    _ftxt = format_rejection_summary(_filtered)
+                    with st.expander(
+                            f"共享词库：入库 {len(res.get('new_terms') or {})} 条通用术语"
+                            + (f"，防外泄{_ftxt}" if _ftxt else "")
+                            + "（下一次翻译自动生效）"):
+                        if res.get("new_terms"):
+                            st.write("\n".join(
+                                f"- {k} = {v}" for k, v in res["new_terms"].items()))
+                        if _filtered:
+                            st.caption("以下词条像客户专属信息，已自动过滤、未入库：")
+                            st.write("\n".join(
+                                f"- {r['src']}（{r['reason']}）" for r in _filtered[:30]))
                     if job.get("gh_synced"):
-                        st.caption("本次新增术语已写回 GitHub 共享术语表，所有用户下次打开都能用到")
-                    else:
-                        st.caption("想让大家共享新增术语：在 Streamlit Secrets 里配置 GITHUB_TOKEN 即可自动写回仓库")
+                        st.caption("本次新增通用术语已写回 GitHub 共享词库，全公司下次打开都能复用省 token")
+                    elif res.get("new_terms"):
+                        st.caption("想让全公司共享新增术语：在 Streamlit Secrets 里配置 GITHUB_TOKEN 即可自动写回仓库")
                 with st.expander("处理日志"):
                     st.code("\n".join(res["logs"]))
 

@@ -2,7 +2,8 @@
 """本地术语上传补丁：在「📖 术语词典」折叠区顶部加入上传入口，上传后并入共享术语词典。
 
 特点：
-- 任何用户打开网页都可上传自己的本地术语，合并进共享词库 glossary_shared.json 并推送到 GitHub；
+- 公司员工打开网页上传本地术语，通用术语合并进共享词库 glossary_shared.json 并推送到 GitHub
+  （入库前经 glossary_filter 过滤，位号/尺寸/编号/路径/长句/专名不入库防外泄）；
 - 其他用户刷新/重新打开网页即可在「术语词典」看到并使用；
 - 支持 txt / csv / tsv / xlsx / json / docx，每行或每两列：原文=译文（或原文,译文）；
 - 重复自动过滤：与共享词库、自动词库、当前术语表及文件内重复项自动去重（按术语原文，兼容中英顺序颠倒）；
@@ -506,10 +507,16 @@ def _github_put_shared(data: dict, token: str, repo: str, sha=None) -> bool:
 
 
 def sync_shared_upload(new_pairs, own_text: str = ""):
-    """把上传术语去重后并入共享词库：先写本机 glossary_shared.json，再推 GitHub。
+    """把上传术语过滤、去重后并入共享词库：先写本机，再推 GitHub。
 
-    返回 dict：added / dup / local_ok / pushed / has_token / shared。
+    入库前统一走 glossary_filter（manual=True）：员工主动上传的通用工程
+    术语/缩略语正常入库；设备位号、尺寸、合同/项目/图纸编号、路径、长句、
+    专名等客户专属词条被拦，不进共享词库、不外泄。
+    返回 dict：added / dup / filtered（被拦清单）/ local_ok / pushed /
+    has_token / shared。
     """
+    from .glossary_filter import filter_glossary_pairs
+    new_pairs, filtered = filter_glossary_pairs(list(new_pairs or []), manual=True)
     token = _get_secret("GITHUB_TOKEN")
     repo = _get_secret("GITHUB_REPO") or _GH_REPO_DEFAULT
     main_shared = _main_shared_dict() or {}
@@ -520,8 +527,8 @@ def sync_shared_upload(new_pairs, own_text: str = ""):
     extra = _extra_existing_dicts(extra_pairs=own_pairs, remote_dict=remote_shared)
     _, added, dup = merge_glossary_pairs("", new_pairs, extra_existing=extra)
     if not added:
-        return {"added": [], "dup": dup, "local_ok": True, "pushed": False,
-                "has_token": bool(token), "shared": local_shared}
+        return {"added": [], "dup": dup, "filtered": filtered, "local_ok": True,
+                "pushed": False, "has_token": bool(token), "shared": local_shared}
 
     merged = _merge_shared_dicts(local_shared, remote_shared)
     seen = {_canonical_key(k, v) for k, v in merged.items()}
@@ -551,8 +558,8 @@ def sync_shared_upload(new_pairs, own_text: str = ""):
                     _update_main_shared(merged)
             pushed = _github_put_shared(merged, token, repo, sha2)
 
-    return {"added": added, "dup": dup, "local_ok": local_ok, "pushed": pushed,
-            "has_token": bool(token), "shared": merged}
+    return {"added": added, "dup": dup, "filtered": filtered, "local_ok": local_ok,
+            "pushed": pushed, "has_token": bool(token), "shared": merged}
 
 
 # ----------------------------------------------------------------------
@@ -605,10 +612,14 @@ def _on_upload_change():
         res = sync_shared_upload(all_pairs, own_text=own_text)
         added = res["added"]
         dup = res["dup"]
+        from .glossary_filter import format_rejection_summary
+        filtered_txt = format_rejection_summary(res.get("filtered") or [])
         if added:
-            msg = f"已共享导入 {len(added)} 条术语"
+            msg = f"已共享导入 {len(added)} 条通用术语"
             if dup:
                 msg += f"，自动过滤重复 {dup} 条"
+            if filtered_txt:
+                msg += f"，防外泄{filtered_txt}（位号/尺寸/编号/专名等不入库）"
             if invalid:
                 msg += f"，忽略无效行 {invalid} 行"
             msg += "。"
@@ -626,6 +637,8 @@ def _on_upload_change():
                 level = "warn"
         else:
             msg = f"没有新增术语（自动过滤重复 {dup} 条"
+            if filtered_txt:
+                msg += f"，防外泄{filtered_txt}"
             if invalid:
                 msg += f"，忽略无效行 {invalid} 行"
             msg += "），共享词库无变化。"
@@ -645,9 +658,10 @@ def _render_glossary_uploader():
         key=_UPLOADER_KEY,
         on_change=_on_upload_change,
         help="每行或每两列：原文=译文（或原文,译文 / 制表符分隔）；表头行会自动忽略。"
-             "上传后并入共享术语词典，所有人刷新/重新打开网页即可看到；重复术语自动过滤。",
+             "通用工程术语并入共享词典供全公司复用省 token；设备位号、尺寸、"
+             "合同/项目/图纸编号、路径、长句、客户专名会自动过滤，不入库、不外泄。",
     )
-    st.caption("上传后自动去重并写入共享词库；配置 GITHUB_TOKEN 会同步 GitHub 持久保存，所有人可见。")
+    st.caption("共享默认开：通用术语自动去重入库并同步 GitHub；位号/尺寸/编号/专名等客户专属词条自动过滤。")
     msg = st.session_state.get(_MSG_KEY)
     if msg:
         level = st.session_state.get(_LEVEL_KEY, "info")

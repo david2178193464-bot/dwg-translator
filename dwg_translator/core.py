@@ -726,14 +726,19 @@ def split_batches(items: List, size: int):
         yield items[start:start + size]
 
 
-def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
-                      limit: int = 300) -> Dict[str, str]:
+def auto_add_glossary_with_report(new_pairs: Dict[str, str], glossary_path: str,
+                                  limit: int = 300):
     """
-    从「原文 → 译文」里挑出像专业术语的短词（1~4 个词、无标点、非句子），
-    并入自动术语表文件 glossary_auto.json。下次翻译会带着这些术语去提示模型，
-    既统一译法又更快。返回本次新增的术语。
+    从「原文 → 译文」里挑出像专业术语的短词，并入自动术语表
+    glossary_auto.json（app.py 随后把新增术语并入共享词库同步 GitHub）。
+
+    入库前统一走 glossary_filter 过滤：只收短的通用工程术语，设备位号/
+    尺寸/合同项目编号/路径/长句/专名等客户专属词条一律不入库。
+    返回 (本次新增术语 dict, 被过滤清单 [{src, dst, reason}])，供统计展示，
+    不静默丢弃。
     """
-    def _is_term(src: str, zh: str) -> bool:
+    def _is_term_shape(src: str, zh: str) -> bool:
+        """像术语的形状（短、非句子）；位号/尺寸等在此不拦，交给过滤分类。"""
         s = (src or "").strip()
         z = (zh or "").strip()
         if not s or not z or len(z) > 16 or len(s) > 45:
@@ -743,21 +748,8 @@ def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
             return False
         if re.search(r"[\u4e00-\u9fff]", s):
             return False
-        if re.search(r"[.,;:!?()\[\]{}\"“”/\\]", s):
+        if re.search(r"[.,;!?()\[\]{}" + '"' + "“”]", s):
             return False
-        # P0：尺寸+缩略语/纯缩略语/设备编号不自动学习，避免错误译法
-        # （如 900X600 EAD=排风风阀）被写进共享词库后强制复用
-        try:
-            from .text_pipeline import abbreviations_for_profession
-            up = s.upper()
-            if up in abbreviations_for_profession(""):
-                return False
-            if re.match(r"^\d+(?:\.\d+)?\s*[xX×]\s*\d+", up):
-                return False
-            if re.match(r"^[A-Z]{1,6}(?:[-_][A-Z0-9]+)+$", up) and re.search(r"\d", up):
-                return False
-        except Exception:
-            pass
         low = " " + s.lower() + " "
         for bad in (" shall ", " must ", " may ", " will ", " is ", " are ", " be ",
                     " to ", " and ", " of ", " for ", " with ", " the ", " this ", " that "):
@@ -766,14 +758,25 @@ def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
         caps = sum(1 for w in words if w.isupper() or (w[:1].isupper()))
         return caps >= max(1, int(len(words) * 0.6 + 0.999))
 
-    added: Dict[str, str] = {}
+    candidates: Dict[str, str] = {}
     for src, zh in (new_pairs or {}).items():
         if not isinstance(src, str) or not isinstance(zh, str):
             continue
-        if _is_term(src, zh):
-            added[src.strip().upper()] = zh.strip()
+        if _is_term_shape(src, zh):
+            candidates[src.strip().upper()] = zh.strip()
+
+    # 已有确定性缩略语表覆盖的词不自动学习（不是外泄风险，静默跳过不计过滤）
+    try:
+        from .text_pipeline import abbreviations_for_profession
+        known_abbr = abbreviations_for_profession("")
+        candidates = {k: v for k, v in candidates.items() if k not in known_abbr}
+    except Exception:
+        pass
+
+    from .glossary_filter import filter_glossary_dict
+    added, rejected = filter_glossary_dict(candidates)
     if not added or not glossary_path:
-        return added
+        return added, rejected
 
     data: Dict[str, str] = {}
     if os.path.isfile(glossary_path):
@@ -793,8 +796,14 @@ def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
             json.dump(data, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
-    return fresh
+    return fresh, rejected
 
+
+def auto_add_glossary(new_pairs: Dict[str, str], glossary_path: str,
+                      limit: int = 300) -> Dict[str, str]:
+    """兼容旧接口：只返回本次新增术语（过滤逻辑见 _with_report 版）。"""
+    fresh, _rejected = auto_add_glossary_with_report(new_pairs, glossary_path, limit)
+    return fresh
 
 def translate_batches_parallel(batches: List[List[str]], config: Dict,
                                memory: Optional[TranslationMemory] = None,

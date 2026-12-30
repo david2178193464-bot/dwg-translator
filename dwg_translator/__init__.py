@@ -13,7 +13,7 @@ import urllib.request
 from .core import (
     DEFAULT_CONFIG, QAReport, TranslationMemory, validate_config,
     protect_numbers, restore_numbers, should_translate, resolve_font_path,
-    auto_add_glossary, reset_usage, get_usage,
+    auto_add_glossary, auto_add_glossary_with_report, reset_usage, get_usage,
 )
 from .dxf_backend import process_dxf, repair_libredwg_dxf
 from .pdf_backend import process_pdf
@@ -25,7 +25,7 @@ from .preview import (
 __all__ = [
     "DEFAULT_CONFIG", "QAReport", "TranslationMemory", "validate_config",
     "protect_numbers", "restore_numbers", "should_translate", "resolve_font_path",
-    "auto_add_glossary",
+    "auto_add_glossary", "auto_add_glossary_with_report",
     "process_dxf", "process_pdf", "process_file", "convert_dwg_to_dxf", "repair_libredwg_dxf",
     "convert_dxf_to_dwg", "find_dxf2dwg_cli",
     "find_oda_converter", "find_libredwg_cli", "find_accoreconsole",

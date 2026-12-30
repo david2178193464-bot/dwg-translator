@@ -1130,11 +1130,22 @@ def process_pdf(input_path: str, output_path: str, config: Dict,
                 qa.extra["plan_skipped"] = (qa.extra.get("plan_skipped", 0)
                                              + before_plan - len(blocks))
 
-            # 相同原文只翻译/落图一次（例如多个相同家具尺寸标注只翻第一处）
-            if _dedupe_rep and blocks:
-                blocks, _dup_n = _dedupe_repeated_blocks(blocks)
+            # 相同原文只调用一次 API，但每一处都落图（与 DXF 路径及 UI 文案一致）。
+            # 旧行为直接删掉重复块，导致重复标注只有第一处有译文；API 层去重
+            # 在下方 uniq 构造处已实现，这里只统计重复处数供日志/对账。
+            if blocks:
+                _seen_keys = set()
+                _dup_n = 0
+                for _b in blocks:
+                    _k = " ".join(str(_b.get("text", "")).split()).upper()
+                    if _k and _k in _seen_keys:
+                        _dup_n += 1
+                    elif _k:
+                        _seen_keys.add(_k)
                 if _dup_n:
-                    log(f"第 {pno + 1} 页：相同原文只翻译一次，跳过重复文字 {_dup_n} 处")
+                    qa.extra["repeated_placed"] = qa.extra.get("repeated_placed", 0) + _dup_n
+                    log(f"第 {pno + 1} 页：相同原文 {_dup_n} 处重复出现，"
+                        f"只调用一次翻译、每处都落图")
 
             qa.total += len(blocks)
             log(f"第 {pno + 1} 页：确认待翻译 {len(blocks)} 条", 0.04 + 0.02 * pno / n_pages)
