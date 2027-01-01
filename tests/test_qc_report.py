@@ -161,7 +161,9 @@ def test_summary_counts_and_reconciliation():
     assert s["覆盖率"] == 0.5
     assert s["对账状态"] == "对账一致" and s["对账差异"] == []
     assert s["确定性问题数"] >= 1
-    assert s["交付建议"] in ("修复 P0 后交付", "需人工抽查")
+    assert s["交付建议"] == "未达成：修复确定性问题后交付"
+    assert s["未处置确定性数"] == s["确定性问题数"] >= 1
+    assert "未处置确定性" in s["交付结论"] and "应译总数2条" in s["交付结论"]
 
     bad = _one(rows, stats={**stats, "已落图": 2})
     assert bad["summary"]["对账状态"] == "对账不一致"
@@ -329,3 +331,30 @@ def test_qc017_inference_threshold_and_side_separation():
     hits = [i for i in rep["issues"] if i["规则"] == "QC-017"]
     assert len(hits) == 1 and hits[0]["确定性"] == "疑似"
     assert "原文侧文件级推断" in hits[0]["证据"]
+
+
+# --- 备注不等于判定：结论现算、三数同句（2027-01-01）-------------------
+
+def test_conclusion_clean_is_deliverable_with_zero_counts():
+    rep = _one([_row("FIRE DAMPER", "防火阀")])
+    s = rep["summary"]
+    assert s["交付建议"] == "可交付"
+    assert (s["未处置确定性数"], s["未处置疑似数"], s["没查文本数"]) == (0, 0, 0)
+    assert s["交付结论"].startswith("可交付（未处置确定性0条")
+
+
+def test_conclusion_suspected_only_needs_human_check():
+    rep = _date("03/04/2026", "04/03/2026")
+    s = rep["summary"]
+    if s["未处置确定性数"] == 0 and s["未处置疑似数"] > 0:
+        assert s["交付建议"] == "需人工抽查后交付"
+
+
+def test_conclusion_deterministic_blocks_deliverable():
+    rep = _one([_row("LEVEL .90", "标高 90"), _row("FIRE DAMPER", "防火阀")])
+    s = rep["summary"]
+    assert s["未处置确定性数"] >= 1
+    assert s["交付建议"].startswith("未达成")
+    assert "可交付" not in s["交付结论"].split("（")[0]
+    text = qc_report_to_csv(rep)
+    assert "交付结论" in text and "未处置确定性" in text

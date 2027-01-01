@@ -1053,10 +1053,14 @@ def build_qc_report(files, batch_stats: Optional[dict] = None,
     sev = Counter(i["严重程度"] for i in all_issues)
     deterministic = sum(1 for i in all_issues if i["确定性"] == "确定性")
     suspected = len(all_issues) - deterministic
-    if sev.get("P0"):
-        advice = "修复 P0 后交付"
-    elif sev.get("P1") or suspected:
-        advice = "需人工抽查"
+    # 备注不等于判定：查到的问题在处置前一律算未处置，确定性与疑似
+    # 分开计数不混报；结论由登记状态现算，不手写。确定性未处置只要
+    # 有一条，结论动词就降到未达成，不许用「基本合格」磨平。
+    unchecked = max(should - translated, 0)
+    if deterministic:
+        advice = "未达成：修复确定性问题后交付"
+    elif suspected or unchecked:
+        advice = "需人工抽查后交付"
     else:
         advice = "可交付"
     summary = {
@@ -1078,6 +1082,9 @@ def build_qc_report(files, batch_stats: Optional[dict] = None,
         "P2": sev.get("P2", 0), "P3": sev.get("P3", 0),
         "每千应译文本问题数": round(len(all_issues) * 1000 / should, 1)
         if should else 0.0,
+        "未处置确定性数": deterministic,
+        "未处置疑似数": suspected,
+        "没查文本数": unchecked,
         "交付建议": advice,
     }
     stats = _stats_summary(batch_stats)
@@ -1090,6 +1097,14 @@ def build_qc_report(files, batch_stats: Optional[dict] = None,
     summary["对账差异"] = diffs
     summary["对账状态"] = ("未提供成本报告" if not stats
                            else "对账不一致" if diffs else "对账一致")
+    if diffs and not deterministic:
+        summary["交付建议"] = "需人工抽查后交付"
+    # 结论句不可拆：判定词与三数绑在同一句，转述丢数按未判定读。
+    summary["交付结论"] = (
+        f"{summary['交付建议']}"
+        f"（未处置确定性{deterministic}条、未处置疑似{suspected}条、"
+        f"没查文本{unchecked}条、应译总数{should}条；"
+        f"对账：{summary['对账状态']}）")
 
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     all_issues.sort(key=lambda i: (order.get(i["严重程度"], 9),
@@ -1116,10 +1131,13 @@ def qc_report_to_csv(report: dict) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["批量交付质检报告（第一期）"])
+    if s.get("交付结论"):
+        w.writerow(["交付结论", s["交付结论"]])
     for key in ["文件数", "文本总数", "应译数", "已译数", "已放置数",
                 "合法跳过数", "翻译失败数", "无空位数", "覆盖率",
                 "唯一原文数", "唯一送模型", "问题总数", "确定性问题数",
-                "疑似问题数", "P0", "P1", "P2", "P3",
+                "疑似问题数", "未处置确定性数", "未处置疑似数",
+                "没查文本数", "P0", "P1", "P2", "P3",
                 "每千应译文本问题数", "交付建议", "对账状态"]:
         w.writerow([key, "" if s.get(key) is None else s.get(key, "")])
     for diff in s.get("对账差异") or []:
