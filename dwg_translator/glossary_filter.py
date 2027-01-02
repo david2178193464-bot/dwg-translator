@@ -56,6 +56,8 @@ _DIMENSION_RE = re.compile(
     r"|\b\d+\s*/\s*\d+\s*(?:\"|inch|in)\b)",
     re.IGNORECASE,
 )
+# 通用灭火剂代号白名单：IG-541 / FM-200 等是通用术语，不是设备位号
+_GENERIC_AGENT_RE = re.compile(r"\b(?:IG-541|FM-200|NOVEC\s?1230|HFC-227EA)\b", re.IGNORECASE)
 # 设备位号/编号：AHU-01 / P-101 / FD-01 / AHU-RF-01 / 句中夹带的同类标记
 _TAG_RE = re.compile(r"\b[A-Z]{1,6}(?:[-_][A-Z0-9]+)*[-_]\d{1,4}[A-Z]?\b")
 # 无分隔符位号：AHU01 / FCU2（白名单通用代码除外，见 _GENERIC_CODE_RE）
@@ -143,7 +145,7 @@ def classify_term(src: str, dst: str, manual: bool = False) -> Optional[str]:
             or _DATE_RE.search(both) or _LONG_CODE_RE.match(en_up.replace(" ", ""))):
         return REASON_DOC_NO
     # 设备位号/编号：AHU-01、句中 FD-01、ROOM 101、无分隔符 AHU01
-    if _TAG_RE.search(en_up) or _ROOM_NO_RE.match(en_up):
+    if _TAG_RE.search(_GENERIC_AGENT_RE.sub("", en_up)) or _ROOM_NO_RE.match(en_up):
         return REASON_TAG
     if _TAG_NOSPLIT_RE.match(en_up) and not _GENERIC_CODE_RE.match(en_up):
         return REASON_TAG
